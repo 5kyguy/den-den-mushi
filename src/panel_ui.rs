@@ -13,7 +13,6 @@ use crate::model::{display_app, relative_time, GLYPH_CHEVRON_DOWN, GLYPH_CHEVRON
 use crate::panel::{entry_urgency, filter_history, group_glyph, group_history, rule_rows, RuleRow};
 use crate::rules::{rules_from_json, AppRule, RuleSet, RuleTimeout};
 use crate::server::{ControlProxy, UiEvent};
-use crate::theme::Settings;
 use crate::ui::{self, SlideBin};
 use futures_util::StreamExt;
 use gtk::gdk;
@@ -237,7 +236,8 @@ async fn dispatch(proxy: &ControlProxy<'_>, call: PanelCall) -> Result<(), Strin
 impl Panel {
     pub(crate) fn new(
         application: &gtk::Application,
-        settings: &Settings,
+        namespace: &str,
+        motion: bool,
         calls: UnboundedSender<PanelCall>,
     ) -> Self {
         let window = gtk::ApplicationWindow::builder()
@@ -256,7 +256,7 @@ impl Panel {
         if gtk4_layer_shell::is_supported() {
             window.init_layer_shell();
             window.set_layer(Layer::Overlay);
-            window.set_namespace(Some(settings.namespace.as_str()));
+            window.set_namespace(Some(namespace));
             window.set_anchor(Edge::Top, true);
             window.set_anchor(Edge::Bottom, true);
             window.set_anchor(Edge::Right, true);
@@ -507,8 +507,14 @@ impl Panel {
             calls,
             target_open: false,
             motion: None,
-            motion_enabled: settings.motion,
+            motion_enabled: motion,
         }
+    }
+
+    /// Follow the live motion switch. A slide already running finishes;
+    /// the next one jumps when the switch is off.
+    pub(crate) fn set_motion(&mut self, motion: bool) {
+        self.motion_enabled = motion;
     }
 
     pub(crate) fn apply_insets(&self, insets: Insets) {

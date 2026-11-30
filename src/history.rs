@@ -187,6 +187,26 @@ impl HistoryLog {
         }
     }
 
+    /// Apply a new cap at runtime. Entries past the cap are dropped from
+    /// the list, and from disk on the next store. Returns whether entries
+    /// were dropped.
+    pub fn set_max(&mut self, max: usize) -> bool {
+        self.max = max;
+        let before = self.entries.len();
+        self.entries.truncate(max);
+        before != self.entries.len()
+    }
+
+    /// Turn persistence on or off at runtime. Returns whether the switch
+    /// moved. The caller stores the list when it moves on: that is the
+    /// moment the file starts existing again. Turning it off leaves the
+    /// file as it is.
+    pub fn set_persist(&mut self, persist: bool) -> bool {
+        let was = self.persist;
+        self.persist = persist;
+        was != persist
+    }
+
     /// Drop duplicate ids (keep the newest copy) and anything past the cap.
     fn normalize(&mut self) -> bool {
         let original = self.entries.clone();
@@ -594,6 +614,63 @@ mod tests {
         assert!(text.contains("note 3"));
         assert!(!text.contains("note 1"));
         assert!(!text.contains("note 2"));
+    }
+
+    #[test]
+    fn set_max_trims_the_list_at_runtime() {
+        let mut log = HistoryLog::memory(10);
+        record_all(&mut log, &[1, 2, 3]);
+        assert!(log.set_max(2));
+        let ids: Vec<u32> = log.entries().iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, vec![3, 2]);
+        // Growing the cap drops nothing.
+        assert!(!log.set_max(10));
+        assert_eq!(log.entries().len(), 2);
+        // A new entry honors the runtime cap.
+        assert!(!log.set_max(2));
+        record_all(&mut log, &[4]);
+        assert_eq!(log.entries().len(), 2);
+        assert!(log.set_max(0));
+        assert!(log.entries().is_empty());
+        assert!(!log.record(&note(5, "nope"), &actions(), false));
+    }
+
+    #[test]
+    fn set_max_trims_the_file_when_persist_is_on() {
+        let scratch = Scratch::new();
+        let path = scratch.path();
+        let mut log = HistoryLog::load(10, true, path.clone());
+        record_all(&mut log, &[1, 2, 3]);
+        log.store();
+        assert!(log.set_max(1));
+        log.store();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("note 3"));
+        assert!(!text.contains("note 1"));
+        assert!(!text.contains("note 2"));
+    }
+
+    #[test]
+    fn set_persist_writes_when_turned_on_and_freezes_when_off() {
+        let scratch = Scratch::new();
+        let path = scratch.path();
+        let mut log = HistoryLog::load(10, false, path.clone());
+        record_all(&mut log, &[1, 2]);
+        log.store();
+        assert!(!path.exists());
+
+        assert!(log.set_persist(true));
+        assert!(!log.set_persist(true));
+        log.store();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("note 1"));
+        assert!(text.contains("note 2"));
+
+        assert!(log.set_persist(false));
+        record_all(&mut log, &[3]);
+        log.store();
+        let after = fs::read_to_string(&path).unwrap();
+        assert_eq!(after, text);
     }
 
     #[test]

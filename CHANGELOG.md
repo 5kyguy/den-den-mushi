@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 GitHub Releases for each version are published from the matching section below;
 see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
 
+## [Unreleased]
+
+### Added
+
+- Runtime settings core: a `$XDG_STATE_HOME/den-den-mushi/settings.json`
+  overlay for the fields the daemon can change while running (the
+  timeouts, `history_max`, `history_persist`, `motion`, `margin`), layered
+  overlay > `config.toml` > default. `config.toml` stays read-only.
+- The daemon follows edits to the overlay live, the same follow
+  `theme.json` and the do-not-disturb file get: timeouts apply to
+  notifications that arrive after, the history cap trims immediately and
+  signals `HistoryChanged`, a persistence switch moves the file, motion
+  applies to the next animation, and the margin re-anchors the stack.
+  `namespace` stays read once at startup, coupled to the r2-d2 blur rule.
+- Overlay writes are atomic renames with the same `0600` / `0700` modes
+  as `history.json`; an empty overlay deletes the file, and an unparsable
+  one is ignored.
+
 ## [0.1.1] - 2026-11-12
 
 ### Added

@@ -22,6 +22,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const CARD_WIDTH: i32 = 380;
@@ -30,7 +31,7 @@ const MAX_CARDS: usize = 8;
 const GLYPH_PX: i32 = 11;
 
 pub fn run(
-    settings: Settings,
+    settings: Arc<RwLock<Settings>>,
     dnd: std::sync::Arc<AtomicBool>,
     events: Receiver<UiEvent>,
     commands: tokio::sync::mpsc::UnboundedSender<UiCommand>,
@@ -141,7 +142,7 @@ struct Shell {
     last_integrate: Instant,
     last_frame_us: i64,
     provider: gtk::CssProvider,
-    settings: Settings,
+    settings: Arc<RwLock<Settings>>,
     dnd: std::sync::Arc<AtomicBool>,
     commands: tokio::sync::mpsc::UnboundedSender<UiCommand>,
     insets: Insets,
@@ -154,16 +155,24 @@ struct Watched {
     style: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
     theme_json: Option<std::time::SystemTime>,
     dnd: Option<std::time::SystemTime>,
+    settings: Option<std::time::SystemTime>,
 }
 
 impl Shell {
     fn new(
         application: &gtk::Application,
-        settings: Settings,
+        settings: Arc<RwLock<Settings>>,
         dnd: std::sync::Arc<AtomicBool>,
         commands: tokio::sync::mpsc::UnboundedSender<UiCommand>,
         panel_calls: tokio::sync::mpsc::UnboundedSender<panel_ui::PanelCall>,
     ) -> Self {
+        // `namespace` is load-time only: the blur layer rule in r2-d2
+        // matches the one the daemon started with. Motion and margin are
+        // read live from the shared settings.
+        let (namespace, motion) = {
+            let guard = settings.read().expect("settings");
+            (guard.namespace.clone(), guard.motion)
+        };
         let window = gtk::ApplicationWindow::builder()
             .application(application)
             .decorated(false)
@@ -175,7 +184,7 @@ impl Shell {
         if gtk4_layer_shell::is_supported() {
             window.init_layer_shell();
             window.set_layer(Layer::Overlay);
-            window.set_namespace(Some(settings.namespace.as_str()));
+            window.set_namespace(Some(namespace.as_str()));
             window.set_anchor(Edge::Top, true);
             window.set_anchor(Edge::Right, true);
             window.set_anchor(Edge::Bottom, false);
@@ -192,7 +201,7 @@ impl Shell {
         column.set_halign(Align::End);
         column.set_valign(Align::Start);
         window.set_child(Some(&column));
-        if !settings.motion {
+        if !motion {
             eprintln!("den-den-mushi: motion off");
         }
 
@@ -210,7 +219,7 @@ impl Shell {
 
         let insets = current_insets(&settings);
         apply_insets(&window, insets);
-        let panel = Panel::new(application, &settings, panel_calls);
+        let panel = Panel::new(application, namespace.as_str(), motion, panel_calls);
         panel.apply_insets(insets);
 
         Self {
@@ -239,6 +248,7 @@ impl Shell {
                 UiEvent::Dismiss { id } => self.begin_leave(id),
                 UiEvent::ReloadTheme => self.reload_theme(),
                 UiEvent::TogglePanel => self.panel.toggle(),
+                UiEvent::SettingsChanged => self.settings_changed(),
                 UiEvent::PanelState {
                     history_json,
                     rules_json,
@@ -249,18 +259,14 @@ impl Shell {
 
         self.inset_checks = self.inset_checks.wrapping_add(1);
         if self.inset_checks % 120 == 0 {
-            let insets = current_insets(&self.settings);
-            if insets != self.insets {
-                self.insets = insets;
-                apply_insets(&self.window, insets);
-                self.panel.apply_insets(insets);
-            }
+            self.refresh_insets();
             if self.watched.changed() {
                 self.reload_theme();
                 let on = theme::read_dnd();
                 if on != self.dnd.load(Ordering::SeqCst) {
                     let _ = self.commands.send(UiCommand::SetDoNotDisturb(on));
                 }
+                self.follow_settings();
                 self.watched = Watched::capture();
             }
         }
@@ -305,6 +311,43 @@ impl Shell {
         self.panel.tick();
     }
 
+    /// Settings moved under the overlay: re-resolve the screen insets and
+    /// follow the motion switch. A running animation finishes; the next
+    /// one follows the new value.
+    fn settings_changed(&mut self) {
+        self.refresh_insets();
+        let motion = self.motion();
+        self.panel.set_motion(motion);
+        if !motion {
+            eprintln!("den-den-mushi: motion off");
+        }
+    }
+
+    /// The settings file changed on disk, the same follow the theme and
+    /// do-not-disturb files get. The bus side merges the overlay onto the
+    /// startup config and applies it; applying what is already running
+    /// does nothing.
+    fn follow_settings(&mut self) {
+        let overlay = crate::settings::load_overlay(&theme::settings_path());
+        let _ = self.commands.send(UiCommand::ApplyOverlay(overlay));
+    }
+
+    /// Re-resolve the insets from the live margin and Hyprland, and move
+    /// the layer windows when they changed.
+    fn refresh_insets(&mut self) {
+        let insets = current_insets(&self.settings);
+        if insets != self.insets {
+            self.insets = insets;
+            apply_insets(&self.window, insets);
+            self.panel.apply_insets(insets);
+        }
+    }
+
+    /// The live motion switch.
+    fn motion(&self) -> bool {
+        self.settings.read().expect("settings").motion
+    }
+
     fn on_frame(&mut self, clock: &gdk::FrameClock) -> bool {
         let now = clock.frame_time();
         let dt = if self.last_frame_us == 0 || now <= self.last_frame_us {
@@ -346,7 +389,7 @@ impl Shell {
             return;
         }
         self.last_integrate = Instant::now();
-        let enabled = self.settings.motion;
+        let enabled = self.motion();
         self.retarget();
         for card in &mut self.cards {
             if enabled {
@@ -397,6 +440,7 @@ impl Shell {
     }
 
     fn retarget(&mut self) {
+        let motion = self.motion();
         let heights: Vec<f64> = self.cards.iter().map(card_height).collect();
         let elapsed: Vec<Duration> = self
             .cards
@@ -408,7 +452,7 @@ impl Shell {
             .iter()
             .zip(&elapsed)
             .map(|(card, elapsed)| {
-                card.leaving && !motion::holds_stack_slot(true, *elapsed, self.settings.motion)
+                card.leaving && !motion::holds_stack_slot(true, *elapsed, motion)
             })
             .collect();
         let any_leaving = self.cards.iter().any(|card| card.leaving);
@@ -420,7 +464,7 @@ impl Shell {
             if let Some(y) = target {
                 // Motion off snaps inside `follow` because `any_leaving` is
                 // ignored, and `integrate` snaps the spring on top of that.
-                card.track.follow(y, any_leaving && self.settings.motion);
+                card.track.follow(y, any_leaving && motion);
             }
         }
     }
@@ -431,7 +475,7 @@ impl Shell {
             .iter()
             .position(|card| card.id == note.id && !card.leaving)
         {
-            if self.settings.motion {
+            if self.motion() {
                 self.cards[index].begin_replace(&note);
                 self.arm_frame();
             } else {
@@ -455,7 +499,7 @@ impl Shell {
                 break;
             }
         }
-        let card = build_card(&note, self.commands.clone(), self.settings.motion);
+        let card = build_card(&note, self.commands.clone(), self.motion());
         self.column.add_card(&card.slide);
         self.cards.push(card);
         self.retarget();
@@ -480,13 +524,14 @@ impl Shell {
             return;
         };
         {
+            let exit = motion::exit_duration(self.motion());
             let card = &mut self.cards[index];
             card.leaving = true;
             card.track.spring.target = card.track.spring.position;
             card.track.spring.velocity = 0.0;
             card.motion = Motion {
                 start: Instant::now(),
-                duration: motion::exit_duration(self.settings.motion),
+                duration: exit,
                 leaving: true,
             };
             // Draw the leaving card above the ones that spring up into its slot.
@@ -564,23 +609,33 @@ impl Watched {
         let dnd = std::fs::metadata(theme::dnd_path())
             .and_then(|meta| meta.modified())
             .ok();
+        let settings = std::fs::metadata(theme::settings_path())
+            .and_then(|meta| meta.modified())
+            .ok();
         Self {
             style,
             theme_json,
             dnd,
+            settings,
         }
     }
 
     fn changed(&self) -> bool {
         let fresh = Self::capture();
-        fresh.style != self.style || fresh.theme_json != self.theme_json || fresh.dnd != self.dnd
+        fresh.style != self.style
+            || fresh.theme_json != self.theme_json
+            || fresh.dnd != self.dnd
+            || fresh.settings != self.settings
     }
 }
 
-fn current_insets(settings: &Settings) -> Insets {
+fn current_insets(settings: &Arc<RwLock<Settings>>) -> Insets {
+    // The lock is not held across the hyprctl calls; the margin is read
+    // first and the compositor is asked after.
+    let margin = settings.read().expect("settings").margin;
     let gaps = hyprctl(&["-j", "getoption", "general:gaps_out"]);
     let monitors = hyprctl(&["-j", "monitors"]);
-    gaps::resolve_insets(settings.margin, gaps.as_deref(), monitors.as_deref())
+    gaps::resolve_insets(margin, gaps.as_deref(), monitors.as_deref())
 }
 
 fn hyprctl(args: &[&str]) -> Option<String> {

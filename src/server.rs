@@ -13,7 +13,7 @@ use crate::theme::{self, Settings};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use zbus::fdo::RequestNameFlags;
 use zbus::object_server::SignalContext;
 use zbus::zvariant::{OwnedValue, Structure, Value};
@@ -30,6 +30,9 @@ pub enum UiEvent {
     ReloadTheme,
     /// `den-den-mushi panel` asked the overlay to show or hide.
     TogglePanel,
+    /// Settings changed at runtime. The overlay re-reads the shared
+    /// settings for insets and motion.
+    SettingsChanged,
     /// Latest history, rules, and do-not-disturb, from the control API.
     PanelState {
         history_json: String,
@@ -50,6 +53,8 @@ pub enum UiCommand {
     },
     /// The do-not-disturb file changed outside `SetDoNotDisturb`.
     SetDoNotDisturb(bool),
+    /// The settings overlay file changed outside the control API.
+    ApplyOverlay(crate::settings::Overlay),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -78,14 +83,19 @@ struct Shared {
     /// `config.toml` is never written.
     rules_path: PathBuf,
     dnd: Arc<AtomicBool>,
+    /// The startup `config.toml`. Runtime overlay changes are merged onto
+    /// it, so the effective settings are always overlay > config >
+    /// default. The file itself is not re-read.
+    config: crate::theme::FileConfig,
+    /// Live settings. The timeouts are read when a notification arrives,
+    /// motion and margin by the overlay per frame, from this one copy.
+    settings: Arc<RwLock<Settings>>,
     ui_tx: std::sync::mpsc::Sender<UiEvent>,
     signal_tx: tokio::sync::mpsc::UnboundedSender<OutSignal>,
 }
 
 pub struct NotificationService {
     shared: Arc<Shared>,
-    low_timeout: u64,
-    normal_timeout: u64,
 }
 
 struct Controller {
@@ -127,12 +137,16 @@ impl NotificationService {
         } else {
             app_name.clone()
         };
+        let (low_timeout, normal_timeout) = {
+            let settings = self.shared.settings.read().expect("settings");
+            (settings.timeout_low_ms, settings.timeout_normal_ms)
+        };
         let expire = expire_ms(
             expire_timeout,
             urgency,
             resident,
-            self.low_timeout,
-            self.normal_timeout,
+            low_timeout,
+            normal_timeout,
         );
         let rule = self.shared.rule_for(&stored_app);
         let delivery = rules::apply_rule(
@@ -475,8 +489,11 @@ impl Inner {
 impl Shared {
     /// `next_id` starts at one past the highest saved id so a restart cannot
     /// hand out an id that history still uses.
+    #[allow(clippy::too_many_arguments)]
     fn with_history(
         history: HistoryLog,
+        config: crate::theme::FileConfig,
+        settings: Arc<RwLock<Settings>>,
         rules: RuleSet,
         rules_path: PathBuf,
         dnd: Arc<AtomicBool>,
@@ -494,9 +511,58 @@ impl Shared {
             rules: Mutex::new(rules),
             rules_path,
             dnd,
+            config,
+            settings,
             ui_tx,
             signal_tx,
         }
+    }
+
+    /// Follow a new overlay, typically because `settings.json` changed on
+    /// disk: rebuild the effective settings from the startup config and
+    /// apply them. `config.toml` itself is not re-read.
+    fn apply_overlay(&self, overlay: crate::settings::Overlay) -> bool {
+        let next = Settings::from_config(self.config.clone(), &overlay);
+        self.apply_settings(next)
+    }
+
+    /// Apply new settings at runtime.
+    ///
+    /// The shared copy is replaced, the history cap and the persistence
+    /// switch move to it right away, and the overlay is told to re-read
+    /// its insets and motion. Applying the settings that are already in
+    /// place does nothing, so repeated calls are safe. `namespace` is
+    /// load-time only: a different one in `next` is ignored, because the
+    /// r2-d2 blur rule matches the namespace the daemon started with.
+    /// Returns whether entries were dropped from the saved history list.
+    fn apply_settings(&self, mut next: Settings) -> bool {
+        let history_max = next.history_max;
+        let history_persist = next.history_persist;
+        {
+            let mut guard = self.settings.write().expect("settings");
+            next.namespace = guard.namespace.clone();
+            if *guard == next {
+                return false;
+            }
+            *guard = next;
+        }
+        let trimmed = {
+            let mut history = self.history.lock().expect("history");
+            let trimmed = history.set_max(history_max);
+            let turned_on = history.set_persist(history_persist);
+            if turned_on || (trimmed && history_persist) {
+                history.store();
+            }
+            trimmed
+        };
+        eprintln!(
+            "den-den-mushi: settings history_max={history_max} history_persist={history_persist}"
+        );
+        if trimmed {
+            let _ = self.signal_tx.send(OutSignal::HistoryChanged);
+        }
+        let _ = self.ui_tx.send(UiEvent::SettingsChanged);
+        trimmed
     }
 
     /// Returns whether the stored value changed.
@@ -687,27 +753,36 @@ async fn publish_dnd(controller: &Controller, on: bool, ctxt: &SignalContext<'_>
 }
 
 pub async fn serve(
-    settings: Settings,
+    config: crate::theme::FileConfig,
     rules: RuleSet,
     rules_path: PathBuf,
     dnd: Arc<AtomicBool>,
     ui_tx: std::sync::mpsc::Sender<UiEvent>,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<UiCommand>,
     replace: bool,
-) -> Result<(), String> {
+) -> Result<Arc<RwLock<Settings>>, String> {
     let (signal_tx, mut signal_rx) = tokio::sync::mpsc::unbounded_channel();
-    let history = HistoryLog::load(
-        settings.history_max,
-        settings.history_persist,
-        theme::history_path(),
-    );
+    // The one live settings copy: overlay > config.toml > default. The
+    // same Arc is handed back to the caller for the overlay.
+    let overlay = crate::settings::load_overlay(&theme::settings_path());
+    let settings = Arc::new(RwLock::new(Settings::from_config(config.clone(), &overlay)));
+    let (history_max, history_persist) = {
+        let settings = settings.read().expect("settings");
+        (settings.history_max, settings.history_persist)
+    };
+    let history = HistoryLog::load(history_max, history_persist, theme::history_path());
     let shared = Arc::new(Shared::with_history(
-        history, rules, rules_path, dnd, ui_tx, signal_tx,
+        history,
+        config,
+        Arc::clone(&settings),
+        rules,
+        rules_path,
+        dnd,
+        ui_tx,
+        signal_tx,
     ));
     let service = NotificationService {
         shared: Arc::clone(&shared),
-        low_timeout: settings.timeout_low_ms,
-        normal_timeout: settings.timeout_normal_ms,
     };
     let controller = Controller {
         shared: Arc::clone(&shared),
@@ -778,6 +853,9 @@ pub async fn serve(
                 UiCommand::SetDoNotDisturb(on) => {
                     publish_dnd(&publisher, on, &control_context).await;
                 }
+                UiCommand::ApplyOverlay(overlay) => {
+                    publisher.shared.apply_overlay(overlay);
+                }
             }
         }
     });
@@ -785,7 +863,7 @@ pub async fn serve(
     // Keep the connection alive for the process lifetime.
     std::mem::forget(connection);
     eprintln!("den-den-mushi: listening on org.freedesktop.Notifications");
-    Ok(())
+    Ok(settings)
 }
 
 fn spawn_exec(argv: &[String]) {
@@ -982,6 +1060,28 @@ mod tests {
         }
     }
 
+    fn test_settings() -> Settings {
+        Settings {
+            margin: None,
+            namespace: "r2-d2-notifications".into(),
+            timeout_low_ms: 4_000,
+            timeout_normal_ms: 5_000,
+            history_max: 100,
+            history_persist: false,
+            motion: true,
+        }
+    }
+
+    /// The `config.toml` that builds `test_settings`: defaults with history
+    /// persistence off, so runtime applies do not write files.
+    fn test_config() -> crate::theme::FileConfig {
+        toml::from_str("history_persist = false\n").unwrap()
+    }
+
+    fn test_settings_arc() -> Arc<RwLock<Settings>> {
+        Arc::new(RwLock::new(test_settings()))
+    }
+
     fn test_shared() -> (
         Arc<Shared>,
         std::sync::mpsc::Receiver<UiEvent>,
@@ -991,6 +1091,8 @@ mod tests {
         let (signal_tx, signal_rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = Arc::new(Shared::with_history(
             HistoryLog::memory(100),
+            test_config(),
+            test_settings_arc(),
             RuleSet::new(Vec::new()),
             PathBuf::new(),
             Arc::new(AtomicBool::new(false)),
@@ -1316,8 +1418,6 @@ mod tests {
         let (shared, ui_rx, _signals) = shared_with(history);
         let service = NotificationService {
             shared: Arc::clone(&shared),
-            low_timeout: 4_000,
-            normal_timeout: 5_000,
         };
         let id = service.notify(
             "Spotify",
@@ -1400,8 +1500,6 @@ mod tests {
         let (shared, ui_rx, mut signals) = test_shared();
         let service = NotificationService {
             shared: Arc::clone(&shared),
-            low_timeout: 4_000,
-            normal_timeout: 5_000,
         };
         let mut shown = Vec::new();
         for hint in [
@@ -1448,8 +1546,6 @@ mod tests {
         let (shared, ui_rx, mut signals) = test_shared();
         let service = NotificationService {
             shared: Arc::clone(&shared),
-            low_timeout: 4_000,
-            normal_timeout: 5_000,
         };
         let tag = |key: &str, value: &str| {
             let mut hints = HashMap::new();
@@ -1551,8 +1647,6 @@ mod tests {
         let (shared, ui_rx, mut signals) = test_shared();
         let service = NotificationService {
             shared: Arc::clone(&shared),
-            low_timeout: 4_000,
-            normal_timeout: 5_000,
         };
 
         shared
@@ -1746,6 +1840,8 @@ mod tests {
         let (signal_tx, signal_rx) = tokio::sync::mpsc::unbounded_channel();
         let shared = Arc::new(Shared::with_history(
             history,
+            test_config(),
+            test_settings_arc(),
             RuleSet::new(Vec::new()),
             PathBuf::new(),
             Arc::new(AtomicBool::new(false)),
@@ -1826,6 +1922,8 @@ mod tests {
         let (signal_tx, mut signals) = tokio::sync::mpsc::unbounded_channel();
         let shared = Arc::new(Shared::with_history(
             HistoryLog::memory(10),
+            test_config(),
+            test_settings_arc(),
             RuleSet::new(Vec::new()),
             rules_path.clone(),
             Arc::new(AtomicBool::new(false)),
@@ -1868,6 +1966,153 @@ mod tests {
         assert!(shared.apply_dnd(false));
         assert!(!theme::read_dnd());
         assert!(!shared.dnd.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn apply_settings_updates_the_live_timeouts() {
+        let (shared, ui_rx, _signals) = test_shared();
+        let service = NotificationService {
+            shared: Arc::clone(&shared),
+        };
+        // expire_timeout -1 and normal urgency pick the normal default.
+        service.notify("Spotify", 0, "", "first", "", vec![], HashMap::new(), -1);
+        match ui_rx.try_recv().expect("first event") {
+            UiEvent::Upsert(note) => assert_eq!(note.expire_ms, Some(5_000)),
+            other => panic!("expected Upsert, got {other:?}"),
+        }
+
+        let mut next = test_settings();
+        next.timeout_normal_ms = 1_500;
+        assert!(!shared.apply_settings(next));
+        match ui_rx.try_recv().expect("settings event") {
+            UiEvent::SettingsChanged => {}
+            other => panic!("expected SettingsChanged, got {other:?}"),
+        }
+
+        service.notify("Spotify", 0, "", "second", "", vec![], HashMap::new(), -1);
+        match ui_rx.try_recv().expect("second event") {
+            UiEvent::Upsert(note) => assert_eq!(note.expire_ms, Some(1_500)),
+            other => panic!("expected Upsert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn apply_settings_trims_history_and_signals_once() {
+        let (shared, ui_rx, mut signals) = test_shared();
+        {
+            let mut history = shared.history.lock().expect("history");
+            for id in [1, 2, 3] {
+                assert!(history.record(&blank(id), &[], false));
+            }
+        }
+        let mut next = test_settings();
+        next.history_max = 1;
+        assert!(shared.apply_settings(next));
+        assert_history(&shared, &[(3, "note 3")]);
+        match signals.try_recv().expect("history signal") {
+            OutSignal::HistoryChanged => {}
+            other => panic!("expected HistoryChanged, got {other:?}"),
+        }
+        match ui_rx.try_recv().expect("settings event") {
+            UiEvent::SettingsChanged => {}
+            other => panic!("expected SettingsChanged, got {other:?}"),
+        }
+
+        // Growing the cap changes no saved entry and signals nothing.
+        let mut big = test_settings();
+        big.history_max = 50;
+        assert!(!shared.apply_settings(big));
+        assert!(signals.try_recv().is_err());
+        assert_history(&shared, &[(3, "note 3")]);
+    }
+
+    #[test]
+    fn apply_settings_keeps_the_startup_namespace() {
+        let (shared, _, _) = test_shared();
+        let mut next = test_settings();
+        next.namespace = "other-namespace".into();
+        shared.apply_settings(next);
+        assert_eq!(
+            shared.settings.read().expect("settings").namespace,
+            "r2-d2-notifications"
+        );
+    }
+
+    #[test]
+    fn apply_overlay_rebuilds_from_the_startup_config() {
+        let (shared, ui_rx, mut signals) = test_shared();
+        {
+            let mut history = shared.history.lock().expect("history");
+            for id in [1, 2] {
+                assert!(history.record(&blank(id), &[], false));
+            }
+        }
+        let overlay = crate::settings::Overlay {
+            history_max: Some(1),
+            motion: Some(false),
+            ..crate::settings::Overlay::default()
+        };
+        assert!(shared.apply_overlay(overlay.clone()));
+        assert_history(&shared, &[(2, "note 2")]);
+        {
+            let settings = shared.settings.read().expect("settings");
+            assert_eq!(settings.history_max, 1);
+            assert!(!settings.motion);
+            // Fields the overlay leaves alone come from the config.
+            assert!(!settings.history_persist);
+            assert_eq!(settings.timeout_normal_ms, 5_000);
+        }
+        assert!(matches!(
+            signals.try_recv().expect("history signal"),
+            OutSignal::HistoryChanged
+        ));
+        match ui_rx.try_recv().expect("settings event") {
+            UiEvent::SettingsChanged => {}
+            other => panic!("expected SettingsChanged, got {other:?}"),
+        }
+
+        // The same overlay again changes nothing and emits nothing.
+        assert!(!shared.apply_overlay(overlay));
+        assert!(signals.try_recv().is_err());
+        assert!(ui_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn apply_settings_persistence_switch_moves_the_file() {
+        let _state = StateDir::lock();
+        let dir = std::env::temp_dir().join(format!(
+            "den-den-mushi-settings-file-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("settings file dir");
+        let path = dir.join("history.json");
+        let (shared, _ui_rx, _signals) = shared_with(HistoryLog::load(10, false, path.clone()));
+        {
+            let mut history = shared.history.lock().expect("history");
+            for id in [1, 2] {
+                assert!(history.record(&blank(id), &[], false));
+            }
+        }
+        assert!(!path.exists());
+
+        let mut on = test_settings();
+        on.history_persist = true;
+        assert!(!shared.apply_settings(on));
+        let text = std::fs::read_to_string(&path).expect("stored on switch");
+        assert!(text.contains("note 1"));
+        assert!(text.contains("note 2"));
+
+        let mut off = test_settings();
+        off.history_persist = false;
+        shared.apply_settings(off);
+        {
+            let mut guard = shared.history.lock().expect("history");
+            guard.record(&blank(3), &[], false);
+            guard.store();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The CLI and a future dashboard both talk to this object. Drive it on a
@@ -1966,15 +2211,6 @@ mod tests {
     async fn exercise_control_api() {
         let (ui_tx, ui_rx) = std::sync::mpsc::channel();
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let settings = crate::theme::Settings {
-            margin: None,
-            namespace: "r2-d2-notifications".into(),
-            timeout_low_ms: 4_000,
-            timeout_normal_ms: 5_000,
-            history_max: 100,
-            history_persist: false,
-            motion: true,
-        };
         let config_dir = theme::state_dir().join("cfg");
         std::fs::create_dir_all(&config_dir).expect("config dir");
         let real_config = config_dir.join("real-config.toml");
@@ -1984,7 +2220,7 @@ mod tests {
         std::os::unix::fs::symlink(&real_config, &config_path).expect("symlink");
         let rules_path = config_dir.join("rules.toml");
         serve(
-            settings,
+            test_config(),
             RuleSet::new(Vec::new()),
             rules_path,
             Arc::new(AtomicBool::new(false)),

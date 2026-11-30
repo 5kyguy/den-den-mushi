@@ -5,6 +5,7 @@
 //! The standalone fallback is the dark half of the White accent, which is
 //! what r2-d2 uses when a wallpaper cannot be read.
 
+use crate::settings::Overlay;
 use serde::Deserialize;
 use serde_json::Value;
 use std::fs;
@@ -104,6 +105,12 @@ pub fn history_path() -> PathBuf {
     state_dir().join("history.json")
 }
 
+/// Runtime settings overrides. The daemon writes this file;
+/// `config.toml` is never rewritten.
+pub fn settings_path() -> PathBuf {
+    state_dir().join("settings.json")
+}
+
 pub fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
@@ -195,7 +202,7 @@ impl FileConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub margin: Option<i32>,
     pub namespace: String,
@@ -209,18 +216,31 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn from_config(parsed: FileConfig) -> Self {
+    /// Effective settings: an overlay value wins over `config.toml`,
+    /// which wins over the default.
+    pub fn from_config(parsed: FileConfig, overlay: &Overlay) -> Self {
         Self {
-            margin: parsed.margin,
+            margin: overlay.margin.or(parsed.margin),
             namespace: parsed
                 .namespace
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "r2-d2-notifications".into()),
-            timeout_low_ms: parsed.timeout_low_ms.unwrap_or(4_000).max(1),
-            timeout_normal_ms: parsed.timeout_normal_ms.unwrap_or(5_000).max(1),
-            history_max: clamp_history_max(parsed.history_max),
-            history_persist: parsed.history_persist.unwrap_or(true),
-            motion: parsed.motion.unwrap_or(true),
+            timeout_low_ms: overlay
+                .timeout_low_ms
+                .or(parsed.timeout_low_ms)
+                .unwrap_or(4_000)
+                .max(1),
+            timeout_normal_ms: overlay
+                .timeout_normal_ms
+                .or(parsed.timeout_normal_ms)
+                .unwrap_or(5_000)
+                .max(1),
+            history_max: clamp_history_max(overlay.history_max.or(parsed.history_max)),
+            history_persist: overlay
+                .history_persist
+                .or(parsed.history_persist)
+                .unwrap_or(true),
+            motion: overlay.motion.or(parsed.motion).unwrap_or(true),
         }
     }
 }
@@ -425,7 +445,7 @@ mod tests {
 
     #[test]
     fn history_settings_default_to_a_private_capped_log() {
-        let defaults = Settings::from_config(FileConfig::default());
+        let defaults = Settings::from_config(FileConfig::default(), &Overlay::default());
         assert_eq!(defaults.history_max, DEFAULT_HISTORY_MAX);
         assert!(defaults.history_persist);
         assert!(defaults.motion);
@@ -434,16 +454,53 @@ mod tests {
         let custom: FileConfig =
             toml::from_str("history_max = 25\nhistory_persist = false\ntimeout_low_ms = 1500\n")
                 .unwrap();
-        let settings = Settings::from_config(custom);
+        let settings = Settings::from_config(custom, &Overlay::default());
         assert_eq!(settings.history_max, 25);
         assert!(!settings.history_persist);
         assert_eq!(settings.timeout_low_ms, 1_500);
 
         let zero: FileConfig = toml::from_str("history_max = 0\n").unwrap();
-        assert_eq!(Settings::from_config(zero).history_max, 0);
+        assert_eq!(
+            Settings::from_config(zero, &Overlay::default()).history_max,
+            0
+        );
 
         let huge: FileConfig = toml::from_str("history_max = 999999\n").unwrap();
-        assert_eq!(Settings::from_config(huge).history_max, HISTORY_MAX_LIMIT);
+        assert_eq!(
+            Settings::from_config(huge, &Overlay::default()).history_max,
+            HISTORY_MAX_LIMIT
+        );
+    }
+
+    #[test]
+    fn overlay_wins_over_config_which_wins_over_default() {
+        let config: FileConfig =
+            toml::from_str("timeout_low_ms = 2000\nhistory_max = 30\nmargin = 12\n").unwrap();
+        let overlay = Overlay {
+            timeout_low_ms: Some(1_000),
+            history_persist: Some(false),
+            margin: Some(4),
+            ..Overlay::default()
+        };
+        let settings = Settings::from_config(config, &overlay);
+        // The overlay wins.
+        assert_eq!(settings.timeout_low_ms, 1_000);
+        assert!(!settings.history_persist);
+        assert_eq!(settings.margin, Some(4));
+        // The config wins.
+        assert_eq!(settings.history_max, 30);
+        // The default.
+        assert_eq!(settings.timeout_normal_ms, 5_000);
+        assert!(settings.motion);
+        assert_eq!(settings.namespace, "r2-d2-notifications");
+
+        // An empty overlay leaves the config alone.
+        let config: FileConfig =
+            toml::from_str("timeout_low_ms = 2000\nhistory_max = 30\nmargin = 12\n").unwrap();
+        let settings = Settings::from_config(config, &Overlay::default());
+        assert_eq!(settings.timeout_low_ms, 2_000);
+        assert_eq!(settings.margin, Some(12));
+        assert!(settings.history_persist);
     }
 
     #[test]
@@ -476,18 +533,18 @@ app = "Mail"
         assert!(!parsed.rules[1].muted);
         assert_eq!(parsed.rules[1].timeout, crate::rules::RuleTimeout::Default);
         assert!(!parsed.rules[1].bypass_dnd);
-        let settings = Settings::from_config(parsed);
+        let settings = Settings::from_config(parsed, &Overlay::default());
         assert_eq!(settings.history_max, 25);
         assert!(!settings.history_persist);
     }
 
     #[test]
     fn motion_defaults_on_and_can_be_turned_off() {
-        assert!(Settings::from_config(FileConfig::default()).motion);
+        assert!(Settings::from_config(FileConfig::default(), &Overlay::default()).motion);
         let off: FileConfig = toml::from_str("motion = false\n").unwrap();
-        assert!(!Settings::from_config(off).motion);
+        assert!(!Settings::from_config(off, &Overlay::default()).motion);
         let on: FileConfig = toml::from_str("motion = true\nhistory_max = 4\n").unwrap();
-        let settings = Settings::from_config(on);
+        let settings = Settings::from_config(on, &Overlay::default());
         assert!(settings.motion);
         assert_eq!(settings.history_max, 4);
     }

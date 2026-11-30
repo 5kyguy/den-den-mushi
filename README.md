@@ -396,6 +396,58 @@ not applied on a running Hyprland: this environment has no Hyprland
 compositor, so `hyprctl` gaps, reserved zones, and blur were not observed
 live. Headless sway has neither Hyprland gaps nor layer rules.
 
+### Runtime settings
+
+`config.toml` is read once at startup and never written. The fields that
+can move while the daemon runs — `timeout_low_ms`, `timeout_normal_ms`,
+`history_max`, `history_persist`, `motion`, and `margin` — have a second
+home in an overlay, `$XDG_STATE_HOME/den-den-mushi/settings.json`, and the
+effective value of a field is overlay > `config.toml` > default:
+
+```json
+{
+  "timeout_normal_ms": 9000,
+  "motion": false
+}
+```
+
+The field names mirror `config.toml`. A field that is not in the file is
+not overridden, so the file only holds what differs. When the last
+override is removed the file is deleted and every field follows
+`config.toml` again.
+
+The daemon follows the file the same way it follows `theme.json` and the
+do-not-disturb file: an edit is picked up within a couple of seconds,
+without a restart. The write itself is a rename of a temporary file in
+the same directory (file mode `0600`, directory `0700`, same as
+`history.json`), so a reader sees the previous file or the new one, and a
+crash mid-write leaves the previous one in place. A file that cannot be
+parsed is ignored with a line on stderr; the settings then come from
+`config.toml` alone.
+
+What a change does while the daemon runs:
+
+- the timeouts apply to notifications that arrive after it; cards already
+  on screen keep their timer
+- `history_max` takes effect at once: entries past the cap are dropped
+  from the list and from the file, and `HistoryChanged` is emitted when
+  entries were dropped
+- `history_persist` turned on stores the list right away; turned off
+  freezes the file exactly as it is
+- `motion` applies to the animations that start after it; one already
+  running finishes
+- `margin` re-anchors the card stack and the panel on the next inset
+  check
+
+`namespace` is not changeable at runtime. The blur rule in r2-d2 matches
+the namespace the daemon started with, so it is read once at startup and
+a runtime change to it is ignored.
+
+Nothing writes the overlay yet. The `SetSettings` / `Settings` members on
+`com.skyguy.DenDenMushi` and a `den-den-mushi settings` command land in
+the next phase on top of this file format and these live-apply rules;
+until then the file is edited by hand and followed.
+
 ### systemd --user
 
 For manual installs; Arch users get the packaged unit from the AUR package
@@ -435,3 +487,9 @@ A later capture on that same headless sway records three cards entering,
 the middle one leaving while the card below springs up, and a `replaces_id`
 crossfade. The layer-shell input region is the visible part of each card
 during that motion. Clicks through the gap were not driven.
+
+The runtime settings above are covered by the unit tests instead: overlay
+round-trip and precedence, the atomic write and file modes, the live
+timeout change on the next notification, the history trim with its
+`HistoryChanged` signal, the persistence switch moving the file, and the
+startup namespace surviving an apply.

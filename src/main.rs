@@ -9,6 +9,7 @@ mod panel;
 mod panel_ui;
 mod rules;
 mod server;
+mod settings;
 mod theme;
 mod ui;
 
@@ -170,7 +171,6 @@ fn run_daemon(replace: bool) {
     }
     let _pid = PidFile::write();
     let config = theme::FileConfig::load();
-    let settings = theme::Settings::from_config(config.clone());
     let rules = rules::RuleSet::new(rules::load_rules(&config.rules, &theme::rules_path()));
     let dnd = Arc::new(AtomicBool::new(theme::read_dnd()));
     let (ui_tx, ui_rx) = std::sync::mpsc::channel();
@@ -180,8 +180,10 @@ fn run_daemon(replace: bool) {
         .enable_all()
         .build()
         .expect("tokio");
-    if let Err(error) = runtime.block_on(server::serve(
-        settings.clone(),
+    // The bus side builds the one live settings copy (overlay >
+    // config.toml > default) and hands it back for the overlay.
+    let settings = match runtime.block_on(server::serve(
+        config,
         rules,
         theme::rules_path(),
         Arc::clone(&dnd),
@@ -189,9 +191,12 @@ fn run_daemon(replace: bool) {
         cmd_rx,
         replace,
     )) {
-        eprintln!("den-den-mushi: {error}");
-        std::process::exit(1);
-    }
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("den-den-mushi: {error}");
+            std::process::exit(1);
+        }
+    };
     ui::run(
         settings,
         dnd,
