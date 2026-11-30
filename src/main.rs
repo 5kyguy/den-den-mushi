@@ -15,7 +15,7 @@ mod ui;
 
 use cli::{
     format_dnd, format_history, next_dnd, parse_dismiss_all, parse_dnd_args, parse_history_args,
-    parse_invoke_args, parse_panel_args, DndArgs, HistoryArgs,
+    parse_invoke_args, parse_panel_args, parse_settings_args, DndArgs, HistoryArgs,
 };
 use futures_util::StreamExt;
 use history::parse_entries;
@@ -88,6 +88,18 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("settings") => {
+            let rest: Vec<String> = args.collect();
+            let refs: Vec<&str> = rest.iter().map(String::as_str).collect();
+            if let Err(error) = parse_settings_args(&refs) {
+                eprintln!("den-den-mushi: {error}");
+                std::process::exit(2);
+            }
+            if let Err(error) = show_settings() {
+                eprintln!("den-den-mushi: {error}");
+                std::process::exit(1);
+            }
+        }
         Some("history") => {
             let rest: Vec<String> = args.collect();
             let refs: Vec<&str> = rest.iter().map(String::as_str).collect();
@@ -147,6 +159,7 @@ Usage:
   den-den-mushi history clear
                              Delete saved notifications
   den-den-mushi panel        Show or hide the notification panel
+  den-den-mushi settings     Open the panel on its settings page
   den-den-mushi dnd          Toggle do not disturb
   den-den-mushi dnd on|off|toggle|status [--json] [--watch]
   den-den-mushi reload       Reread the theme (also SIGUSR1)
@@ -159,9 +172,9 @@ history. `--watch` prints the current state, then another line whenever
 it changes, and exits on SIGINT or a closed pipe.
 
 These commands call com.skyguy.DenDenMushi on the session bus
-(Dismiss, Invoke, History, ClearHistory, TogglePanel,
-SetDoNotDisturb, and the DoNotDisturb property). The panel is a
-client of that same object."
+(Dismiss, Invoke, History, ClearHistory, TogglePanel, ShowSettings,
+Settings, SetSettings, SetDoNotDisturb, and the DoNotDisturb property).
+The panel is a client of that same object."
     );
 }
 
@@ -317,6 +330,38 @@ fn toggle_panel() -> Result<(), String> {
             .await
             .map_err(|error| error.to_string())
     })
+}
+
+/// `den-den-mushi settings`: open the panel on its settings page. A menu
+/// entry runs this, so the failure when the daemon is down has to say
+/// that plainly.
+fn show_settings() -> Result<(), String> {
+    runtime().block_on(async {
+        let connection = session().await?;
+        let proxy = ControlProxy::new(&connection)
+            .await
+            .map_err(|error| error.to_string())?;
+        proxy.show_settings().await.map_err(control_error)
+    })
+}
+
+/// A control call failed because the daemon's bus name is gone, not
+/// because the call itself was bad.
+fn control_error(error: zbus::Error) -> String {
+    let unknown = match &error {
+        zbus::Error::FDO(boxed) => {
+            matches!(**boxed, zbus::fdo::Error::ServiceUnknown(_))
+        }
+        zbus::Error::MethodError(name, ..) => {
+            name.as_str() == "org.freedesktop.DBus.Error.ServiceUnknown"
+        }
+        _ => false,
+    };
+    if unknown {
+        "den-den-mushi is not running".into()
+    } else {
+        error.to_string()
+    }
 }
 
 fn invoke() -> Result<(), String> {

@@ -25,6 +25,16 @@ see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
 - Overlay writes are atomic renames with the same `0600` / `0700` modes
   as `history.json`; an empty overlay deletes the file, and an unparsable
   one is ignored.
+- Control-API members for settings: `Settings()` returns the effective
+  values with their sources (`default` / `config` / `override`);
+  `SetSettings(json)` patches the overlay — absent field unchanged,
+  `null` resets to the `config.toml` value, a value overrides; unknown
+  fields and wrong types are rejected — writes the file, and applies it
+  live; `SettingsChanged` is emitted when the running settings change;
+  `ShowSettings()` opens the panel without toggling it.
+- `den-den-mushi settings` calls `ShowSettings`, with a clear error when
+  the daemon is not running. The settings page it will open is the next
+  phase; until then it opens the notifications list.
 
 ## [0.1.1] - 2026-11-12
 

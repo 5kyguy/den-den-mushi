@@ -536,6 +536,13 @@ impl Panel {
         }
     }
 
+    /// Open without toggling: `ShowSettings` from a menu entry has to be
+    /// safe while the panel is already open. The settings page itself is
+    /// the next phase; until it lands this opens the notifications list.
+    pub(crate) fn show(&mut self) {
+        self.begin_open();
+    }
+
     pub(crate) fn set_state(&mut self, history_json: &str, rules_json: &str, dnd: bool) {
         self.apply_dnd(dnd);
         let history = match parse_entries(history_json) {

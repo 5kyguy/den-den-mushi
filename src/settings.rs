@@ -4,8 +4,8 @@
 //! changeable fields live in an overlay file,
 //! `$XDG_STATE_HOME/den-den-mushi/settings.json`, and the effective value
 //! of a field is overlay > `config.toml` > default. The daemon follows
-//! edits to that file at runtime; the control API's `SetSettings` member
-//! (next phase) is the other writer. An overlay with no overrides left is
+//! edits to that file at runtime; `SetSettings` is the other writer, and
+//! it patches the same file. An overlay with no overrides left is
 //! deleted, so every field follows `config.toml` again. `namespace` is not
 //! overlay-changeable: it is coupled to the Hyprland blur layer rule in
 //! r2-d2 and is read once at startup.
@@ -40,10 +40,66 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    // Written by `SetSettings` (control API, next phase); tested here first.
-    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// Deserialize a tri-state patch field: serde collapses an absent field
+/// and an explicit `null` onto the same `None`, so a patch needs this to
+/// tell "reset this field" (`Some(None)`) from "leave it alone"
+/// (`None`).
+fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<T>::deserialize(deserializer)?;
+    Ok(Some(value))
+}
+
+/// One `SetSettings` patch. A field absent from the JSON is unchanged; a
+/// `null` resets it (the override is removed and `config.toml` wins
+/// again); a value overrides it.
+///
+/// Unknown keys are rejected — that covers `namespace`, which is not
+/// changeable at runtime — and so are values of the wrong type. Values
+/// are clamped when the effective settings are built, the same way
+/// `config.toml` is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Patch {
+    #[serde(default, deserialize_with = "double_option")]
+    pub timeout_low_ms: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub timeout_normal_ms: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub history_max: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub history_persist: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub motion: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub margin: Option<Option<i32>>,
+}
+
+impl Patch {
+    /// Merge onto an overlay in place. Returns whether anything moved.
+    pub fn apply(&self, overlay: &mut Overlay) -> bool {
+        let before = overlay.clone();
+        patch_field(&self.timeout_low_ms, &mut overlay.timeout_low_ms);
+        patch_field(&self.timeout_normal_ms, &mut overlay.timeout_normal_ms);
+        patch_field(&self.history_max, &mut overlay.history_max);
+        patch_field(&self.history_persist, &mut overlay.history_persist);
+        patch_field(&self.motion, &mut overlay.motion);
+        patch_field(&self.margin, &mut overlay.margin);
+        *overlay != before
+    }
+}
+
+fn patch_field<T: Clone>(patched: &Option<Option<T>>, field: &mut Option<T>) {
+    if let Some(next) = patched {
+        *field = next.clone();
     }
 }
 
@@ -67,8 +123,6 @@ pub fn load_overlay(path: &Path) -> Overlay {
 ///
 /// The file mode is `0600` and the directory mode is `0700`, same as
 /// `history.json` and `rules.toml`. An empty path is a no-op, for tests.
-// Called by `SetSettings` (control API, next phase); tested here first.
-#[allow(dead_code)]
 pub fn store_overlay(path: &Path, overlay: &Overlay) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Ok(());
@@ -86,8 +140,6 @@ pub fn store_overlay(path: &Path, overlay: &Overlay) -> Result<(), String> {
 }
 
 /// Where the effective value of a setting came from.
-// Reported by `Settings` (control API, next phase); tested here first.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SettingSource {
@@ -98,7 +150,6 @@ pub enum SettingSource {
 
 /// One field of the settings report: the effective value, after clamps,
 /// and where it came from.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FieldReport<T> {
     pub value: T,
@@ -107,7 +158,6 @@ pub struct FieldReport<T> {
 
 /// The changeable settings, effective values with their sources.
 /// `namespace` is not reported: it cannot change at runtime.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SettingsReport {
     pub timeout_low_ms: FieldReport<u64>,
@@ -118,7 +168,6 @@ pub struct SettingsReport {
     pub margin: FieldReport<Option<i32>>,
 }
 
-#[allow(dead_code)]
 fn source(overlay_has: bool, config_has: bool) -> SettingSource {
     if overlay_has {
         SettingSource::Override
@@ -129,7 +178,6 @@ fn source(overlay_has: bool, config_has: bool) -> SettingSource {
     }
 }
 
-#[allow(dead_code)]
 fn field<T>(overlay_value: &Option<T>, config_value: &Option<T>, value: T) -> FieldReport<T> {
     FieldReport {
         value,
@@ -139,8 +187,6 @@ fn field<T>(overlay_value: &Option<T>, config_value: &Option<T>, value: T) -> Fi
 
 /// Effective settings with the source of each changeable field. The
 /// values are the post-clamp ones the daemon runs with.
-// Called by `Settings` (control API, next phase); tested here first.
-#[allow(dead_code)]
 pub fn report(config: &FileConfig, overlay: &Overlay) -> SettingsReport {
     let settings = Settings::from_config(config.clone(), overlay);
     SettingsReport {
@@ -177,8 +223,6 @@ pub fn report(config: &FileConfig, overlay: &Overlay) -> SettingsReport {
 ///
 /// Readers see the previous file or the new file. A crash during the write
 /// leaves the previous file in place.
-// Called by `store_overlay` once `SetSettings` lands (next phase).
-#[allow(dead_code)]
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     prepare_parent(path)?;
     let tmp = temp_path(path);
@@ -196,7 +240,6 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 fn write_temp(tmp: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -210,7 +253,6 @@ fn write_temp(tmp: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 fn prepare_parent(path: &Path) -> io::Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
@@ -223,7 +265,6 @@ fn prepare_parent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 fn temp_path(path: &Path) -> std::path::PathBuf {
     let name = path
         .file_name()
@@ -337,6 +378,90 @@ mod tests {
             ..Overlay::default()
         };
         store_overlay(std::path::Path::new(""), &overlay).expect("empty path");
+    }
+
+    #[test]
+    fn a_patch_sets_resets_and_leaves_fields_alone() {
+        // A value sets the override, `null` resets it, an absent field is
+        // left alone.
+        let patch: Patch =
+            serde_json::from_str(r#"{"timeout_normal_ms": 9000, "motion": null}"#).unwrap();
+        assert_eq!(
+            patch,
+            Patch {
+                timeout_normal_ms: Some(Some(9_000)),
+                motion: Some(None),
+                ..Patch::default()
+            }
+        );
+
+        let mut overlay = Overlay {
+            timeout_low_ms: Some(2_000),
+            motion: Some(false),
+            ..Overlay::default()
+        };
+        assert!(patch.apply(&mut overlay));
+        assert_eq!(
+            overlay,
+            Overlay {
+                timeout_low_ms: Some(2_000),    // untouched
+                timeout_normal_ms: Some(9_000), // set
+                motion: None,                   // reset
+                ..Overlay::default()
+            }
+        );
+
+        // Applying the same patch again moves nothing.
+        assert!(!patch.apply(&mut overlay));
+
+        // An empty patch is a no-op.
+        assert!(!Patch::default().apply(&mut overlay));
+    }
+
+    #[test]
+    fn a_patch_round_trips_through_the_file() {
+        let scratch = Scratch::new();
+        let path = scratch.path();
+        let patch: Patch =
+            serde_json::from_str(r#"{"history_max": 25, "history_persist": false, "margin": 6}"#)
+                .unwrap();
+        let mut overlay = Overlay::default();
+        assert!(patch.apply(&mut overlay));
+        store_overlay(&path, &overlay).expect("store");
+        assert_eq!(load_overlay(&path), overlay);
+
+        // Resetting every field empties the overlay and deletes the file.
+        let reset: Patch = serde_json::from_str(
+            r#"{"timeout_low_ms": null, "timeout_normal_ms": null, "history_max": null,
+                "history_persist": null, "motion": null, "margin": null}"#,
+        )
+        .unwrap();
+        let mut overlay = load_overlay(&path);
+        assert!(reset.apply(&mut overlay));
+        assert!(overlay.is_empty());
+        store_overlay(&path, &overlay).expect("clear");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_patch_rejects_unknown_fields_and_wrong_types() {
+        // `namespace` is not runtime-changeable: it lands here.
+        let error = serde_json::from_str::<Patch>(r#"{"namespace": "other"}"#)
+            .expect_err("namespace rejected");
+        assert!(error.to_string().contains("unknown field `namespace`"));
+
+        let error = serde_json::from_str::<Patch>(r#"{"namespce": 1}"#).expect_err("typo");
+        assert!(error.to_string().contains("unknown field `namespce`"));
+
+        let error = serde_json::from_str::<Patch>(r#"{"motion": "yes"}"#).expect_err("not a bool");
+        assert!(error.to_string().contains("expected a boolean"));
+
+        let error =
+            serde_json::from_str::<Patch>(r#"{"timeout_low_ms": -1}"#).expect_err("negative");
+        assert!(error.to_string().contains("expected u64"));
+
+        let error = serde_json::from_str::<Patch>(r#"{"margin": 4.5}"#).expect_err("float");
+        assert!(error.to_string().contains("expected i32"));
     }
 
     #[test]

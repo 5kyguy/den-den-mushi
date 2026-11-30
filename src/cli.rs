@@ -123,6 +123,13 @@ pub fn parse_panel_args(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+pub fn parse_settings_args(args: &[&str]) -> Result<(), String> {
+    if let Some(extra) = args.first() {
+        return Err(format!("settings does not take arguments ('{extra}')"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryArgs {
     pub clear: bool,
@@ -296,6 +303,8 @@ mod tests {
         assert!(parse_invoke_args(&["--all"]).is_err());
         assert!(parse_panel_args(&[]).is_ok());
         assert!(parse_panel_args(&["--rules"]).is_err());
+        assert!(parse_settings_args(&[]).is_ok());
+        assert!(parse_settings_args(&["--json"]).is_err());
     }
 
     #[test]

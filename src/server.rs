@@ -30,6 +30,10 @@ pub enum UiEvent {
     ReloadTheme,
     /// `den-den-mushi panel` asked the overlay to show or hide.
     TogglePanel,
+    /// `ShowSettings` asked for the panel on its settings page. The page
+    /// itself is the next phase; until it lands the panel opens on the
+    /// notifications list.
+    ShowSettings,
     /// Settings changed at runtime. The overlay re-reads the shared
     /// settings for insets and motion.
     SettingsChanged,
@@ -63,6 +67,7 @@ enum OutSignal {
     Action { id: u32, key: String },
     HistoryChanged,
     RulesChanged,
+    SettingsChanged,
 }
 
 struct Inner {
@@ -360,6 +365,45 @@ impl Controller {
         let _ = self.shared.ui_tx.send(UiEvent::TogglePanel);
     }
 
+    /// Open the panel on its settings page, without toggling.
+    ///
+    /// The settings page itself is the next phase; until it lands this
+    /// opens the panel on the notifications list. A menu entry can call
+    /// it safely while the panel is already open.
+    fn show_settings(&self) {
+        eprintln!("den-den-mushi: show settings");
+        let _ = self.shared.ui_tx.send(UiEvent::ShowSettings);
+    }
+
+    /// The changeable settings, effective values with their sources, as
+    /// JSON: `{"timeout_low_ms": {"value": 4000, "source": "default"}, ...}`.
+    ///
+    /// The source is `default`, `config`, or `override`. `namespace` is
+    /// not reported: it cannot change at runtime.
+    fn settings(&self) -> zbus::fdo::Result<String> {
+        let overlay = crate::settings::load_overlay(&theme::settings_path());
+        let report = crate::settings::report(&self.shared.config, &overlay);
+        serde_json::to_string(&report).map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
+    }
+
+    /// Patch the runtime settings.
+    ///
+    /// The argument is a JSON object of the changeable fields: a field
+    /// absent from it is unchanged, `null` resets it to the `config.toml`
+    /// value, and a value overrides it. Unknown fields — `namespace`
+    /// included — and values of the wrong type are rejected. The merged
+    /// overlay is written to `settings.json` and applied live.
+    /// `SettingsChanged` is emitted when the running settings change.
+    fn set_settings(&self, json: &str) -> zbus::fdo::Result<()> {
+        let patch: crate::settings::Patch = serde_json::from_str(json).map_err(|error| {
+            zbus::fdo::Error::InvalidArgs(format!("bad settings patch: {error}"))
+        })?;
+        self.shared
+            .patch_settings(&patch)
+            .map_err(zbus::fdo::Error::Failed)?;
+        Ok(())
+    }
+
     /// Saved per-app rules as a JSON array.
     ///
     /// Apps with no rule are not listed. The panel treats those as mute off,
@@ -402,6 +446,9 @@ impl Controller {
 
     #[zbus(signal)]
     async fn rules_changed(ctxt: &SignalContext<'_>) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn settings_changed(ctxt: &SignalContext<'_>) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(
@@ -423,6 +470,9 @@ pub trait Control {
     fn remove_history(&self, id: u32) -> zbus::Result<()>;
     fn invoke_history(&self, id: u32) -> zbus::Result<()>;
     fn toggle_panel(&self) -> zbus::Result<()>;
+    fn show_settings(&self) -> zbus::Result<()>;
+    fn settings(&self) -> zbus::Result<String>;
+    fn set_settings(&self, json: &str) -> zbus::Result<()>;
     fn rules(&self) -> zbus::Result<String>;
     fn set_rule(&self, app: &str, muted: bool, timeout: &str, bypass_dnd: bool)
         -> zbus::Result<()>;
@@ -432,6 +482,9 @@ pub trait Control {
 
     #[zbus(signal)]
     fn rules_changed(&self) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    fn settings_changed(&self) -> zbus::Result<()>;
 }
 
 impl Inner {
@@ -520,13 +573,38 @@ impl Shared {
 
     /// Follow a new overlay, typically because `settings.json` changed on
     /// disk: rebuild the effective settings from the startup config and
-    /// apply them. `config.toml` itself is not re-read.
+    /// apply them. `config.toml` itself is not re-read. Returns whether
+    /// entries were dropped from the saved history list.
     fn apply_overlay(&self, overlay: crate::settings::Overlay) -> bool {
         let next = Settings::from_config(self.config.clone(), &overlay);
         self.apply_settings(next)
     }
 
-    /// Apply new settings at runtime.
+    /// A `SetSettings` patch: merge it onto the overlay file, store the
+    /// file, and apply the result. The file is the one source of truth
+    /// for overrides, so a patch lands there and the running settings
+    /// follow it through the same path a hand edit takes. A patch that
+    /// moves no override touches nothing. Returns whether the running
+    /// settings changed.
+    fn patch_settings(&self, patch: &crate::settings::Patch) -> Result<bool, String> {
+        let path = theme::settings_path();
+        let mut overlay = crate::settings::load_overlay(&path);
+        if !patch.apply(&mut overlay) {
+            return Ok(false);
+        }
+        crate::settings::store_overlay(&path, &overlay)?;
+        let next = Settings::from_config(self.config.clone(), &overlay);
+        Ok(self.apply_settings_inner(next).0)
+    }
+
+    /// Apply new settings at runtime. Returns whether entries were
+    /// dropped from the saved history list.
+    fn apply_settings(&self, next: Settings) -> bool {
+        self.apply_settings_inner(next).1
+    }
+
+    /// The apply itself. Returns whether the running settings changed and
+    /// whether entries were dropped from the saved history list.
     ///
     /// The shared copy is replaced, the history cap and the persistence
     /// switch move to it right away, and the overlay is told to re-read
@@ -534,15 +612,14 @@ impl Shared {
     /// place does nothing, so repeated calls are safe. `namespace` is
     /// load-time only: a different one in `next` is ignored, because the
     /// r2-d2 blur rule matches the namespace the daemon started with.
-    /// Returns whether entries were dropped from the saved history list.
-    fn apply_settings(&self, mut next: Settings) -> bool {
+    fn apply_settings_inner(&self, mut next: Settings) -> (bool, bool) {
         let history_max = next.history_max;
         let history_persist = next.history_persist;
         {
             let mut guard = self.settings.write().expect("settings");
             next.namespace = guard.namespace.clone();
             if *guard == next {
-                return false;
+                return (false, false);
             }
             *guard = next;
         }
@@ -558,11 +635,12 @@ impl Shared {
         eprintln!(
             "den-den-mushi: settings history_max={history_max} history_persist={history_persist}"
         );
+        let _ = self.signal_tx.send(OutSignal::SettingsChanged);
         if trimmed {
             let _ = self.signal_tx.send(OutSignal::HistoryChanged);
         }
         let _ = self.ui_tx.send(UiEvent::SettingsChanged);
-        trimmed
+        (true, trimmed)
     }
 
     /// Returns whether the stored value changed.
@@ -835,6 +913,7 @@ pub async fn serve(
                 }
                 OutSignal::HistoryChanged => Controller::history_changed(&history_context).await,
                 OutSignal::RulesChanged => Controller::rules_changed(&history_context).await,
+                OutSignal::SettingsChanged => Controller::settings_changed(&history_context).await,
             };
             if let Err(error) = result {
                 eprintln!("den-den-mushi: signal: {error}");
@@ -2009,6 +2088,10 @@ mod tests {
         next.history_max = 1;
         assert!(shared.apply_settings(next));
         assert_history(&shared, &[(3, "note 3")]);
+        match signals.try_recv().expect("settings signal") {
+            OutSignal::SettingsChanged => {}
+            other => panic!("expected SettingsChanged, got {other:?}"),
+        }
         match signals.try_recv().expect("history signal") {
             OutSignal::HistoryChanged => {}
             other => panic!("expected HistoryChanged, got {other:?}"),
@@ -2018,10 +2101,12 @@ mod tests {
             other => panic!("expected SettingsChanged, got {other:?}"),
         }
 
-        // Growing the cap changes no saved entry and signals nothing.
+        // Growing the cap emits settings-changed (the cap is a setting)
+        // but no history signal, and drops no saved entry.
         let mut big = test_settings();
         big.history_max = 50;
         assert!(!shared.apply_settings(big));
+        assert_eq!(signals.try_recv().unwrap(), OutSignal::SettingsChanged);
         assert!(signals.try_recv().is_err());
         assert_history(&shared, &[(3, "note 3")]);
     }
@@ -2063,6 +2148,10 @@ mod tests {
             assert_eq!(settings.timeout_normal_ms, 5_000);
         }
         assert!(matches!(
+            signals.try_recv().expect("settings signal"),
+            OutSignal::SettingsChanged
+        ));
+        assert!(matches!(
             signals.try_recv().expect("history signal"),
             OutSignal::HistoryChanged
         ));
@@ -2075,6 +2164,97 @@ mod tests {
         assert!(!shared.apply_overlay(overlay));
         assert!(signals.try_recv().is_err());
         assert!(ui_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn patch_settings_writes_the_file_and_applies_it() {
+        let _state = StateDir::lock();
+        let path = theme::settings_path();
+        assert!(!path.exists());
+        let (shared, ui_rx, mut signals) = test_shared();
+        {
+            let mut history = shared.history.lock().expect("history");
+            for id in [1, 2, 3] {
+                assert!(history.record(&blank(id), &[], false));
+            }
+        }
+
+        // An absent field is unchanged; a value overrides.
+        let patch: crate::settings::Patch =
+            serde_json::from_str(r#"{"history_max": 2, "motion": false}"#).unwrap();
+        assert!(shared.patch_settings(&patch).expect("patch"));
+        let stored = crate::settings::load_overlay(&path);
+        assert_eq!(stored.history_max, Some(2));
+        assert_eq!(stored.motion, Some(false));
+        {
+            let settings = shared.settings.read().expect("settings");
+            assert_eq!(settings.history_max, 2);
+            assert!(!settings.motion);
+        }
+        assert_history(&shared, &[(3, "note 3"), (2, "note 2")]);
+        assert_eq!(signals.try_recv().unwrap(), OutSignal::SettingsChanged);
+        assert_eq!(signals.try_recv().unwrap(), OutSignal::HistoryChanged);
+        match ui_rx.try_recv().expect("settings event") {
+            UiEvent::SettingsChanged => {}
+            other => panic!("expected SettingsChanged, got {other:?}"),
+        }
+
+        // A `null` resets the field; the file then holds the rest only.
+        let reset: crate::settings::Patch = serde_json::from_str(r#"{"motion": null}"#).unwrap();
+        assert!(shared.patch_settings(&reset).expect("reset"));
+        let stored = crate::settings::load_overlay(&path);
+        assert_eq!(stored.history_max, Some(2));
+        assert_eq!(stored.motion, None);
+        assert!(shared.settings.read().expect("settings").motion);
+
+        // Resetting the last override deletes the file.
+        let last: crate::settings::Patch =
+            serde_json::from_str(r#"{"history_max": null}"#).unwrap();
+        assert!(shared.patch_settings(&last).expect("last"));
+        assert!(!path.exists());
+        assert_eq!(
+            shared.settings.read().expect("settings").history_max,
+            crate::theme::DEFAULT_HISTORY_MAX
+        );
+    }
+
+    #[test]
+    fn a_patch_with_the_running_value_still_records_the_override() {
+        let _state = StateDir::lock();
+        let path = theme::settings_path();
+        let (shared, ui_rx, mut signals) = test_shared();
+        // Setting the value that is already running records the override
+        // in the file — a later `config.toml` change will not move it —
+        // but nothing that runs changes, so no signal.
+        let patch: crate::settings::Patch =
+            serde_json::from_str(r#"{"timeout_normal_ms": 5000}"#).unwrap();
+        assert!(!shared.patch_settings(&patch).expect("patch"));
+        assert!(path.exists());
+        assert_eq!(
+            crate::settings::load_overlay(&path).timeout_normal_ms,
+            Some(5_000)
+        );
+        assert!(signals.try_recv().is_err());
+        assert!(ui_rx.try_recv().is_err());
+
+        // The same patch again moves nothing at all: no second write, and
+        // the file keeps the override it already holds.
+        let before = std::fs::read_to_string(&path).unwrap();
+        assert!(!shared.patch_settings(&patch).expect("again"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn show_settings_is_not_a_toggle() {
+        let (shared, ui_rx, _signals) = test_shared();
+        Controller {
+            shared: Arc::clone(&shared),
+        }
+        .show_settings();
+        match ui_rx.try_recv().expect("show event") {
+            UiEvent::ShowSettings => {}
+            other => panic!("expected ShowSettings, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2324,6 +2504,7 @@ mod tests {
         control.invoke().await.expect("invoke empty");
         exercise_history(&control, &notes).await;
         exercise_rules_and_panel(&control, &ui_rx).await;
+        exercise_settings(&control, &ui_rx).await;
     }
 
     async fn exercise_history(control: &ControlProxy<'_>, notes: &NoteBusProxy<'_>) {
@@ -2465,6 +2646,137 @@ mod tests {
         assert!(hidden_entry.dismissed);
         assert_eq!(hidden_entry.summary, "hidden");
         control.set_do_not_disturb(false).await.expect("dnd off");
+    }
+
+    async fn exercise_settings(
+        control: &ControlProxy<'_>,
+        ui_rx: &std::sync::mpsc::Receiver<UiEvent>,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        while ui_rx.try_recv().is_ok() {}
+        let path = theme::settings_path();
+        assert!(!path.exists());
+
+        // The report before any change: values with their sources.
+        let report = settings_report(control).await;
+        assert_eq!(
+            report["timeout_normal_ms"],
+            serde_json::json!({
+                "value": 5_000, "source": "default"
+            })
+        );
+        assert_eq!(
+            report["history_persist"],
+            serde_json::json!({
+                "value": false, "source": "config"
+            })
+        );
+        assert_eq!(
+            report["margin"],
+            serde_json::json!({
+                "value": null, "source": "default"
+            })
+        );
+        // `namespace` is not runtime-changeable, so it is not reported.
+        assert!(report.get("namespace").is_none());
+
+        // A bad patch is rejected and writes nothing.
+        for bad in [
+            r#"{"namespace": "other"}"#,
+            r#"{"motion": "yes"}"#,
+            "{not json",
+        ] {
+            assert!(control.set_settings(bad).await.is_err(), "rejected: {bad}");
+        }
+        assert!(!path.exists());
+
+        let mut changed = control
+            .receive_settings_changed()
+            .await
+            .expect("settings stream");
+        control
+            .set_settings(r#"{"timeout_normal_ms": 9000, "motion": false}"#)
+            .await
+            .expect("set settings");
+        next_stream(&mut changed).await;
+        let report = settings_report(control).await;
+        assert_eq!(
+            report["timeout_normal_ms"],
+            serde_json::json!({
+                "value": 9_000, "source": "override"
+            })
+        );
+        assert_eq!(
+            report["motion"],
+            serde_json::json!({
+                "value": false, "source": "override"
+            })
+        );
+        assert_eq!(
+            report["timeout_low_ms"],
+            serde_json::json!({
+                "value": 4_000, "source": "default"
+            })
+        );
+        let text = std::fs::read_to_string(&path).expect("overlay written");
+        assert!(text.contains("\"timeout_normal_ms\": 9000"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // A patch that moves nothing emits nothing.
+        control
+            .set_settings(r#"{"timeout_normal_ms": 9000}"#)
+            .await
+            .expect("same settings");
+
+        // A `null` resets one field; the others keep their overrides.
+        control
+            .set_settings(r#"{"motion": null}"#)
+            .await
+            .expect("reset motion");
+        next_stream(&mut changed).await;
+        let report = settings_report(control).await;
+        assert_eq!(
+            report["motion"],
+            serde_json::json!({
+                "value": true, "source": "default"
+            })
+        );
+        assert_eq!(report["timeout_normal_ms"]["source"], "override");
+
+        // Resetting the last override deletes the file.
+        control
+            .set_settings(r#"{"timeout_normal_ms": null}"#)
+            .await
+            .expect("reset last");
+        next_stream(&mut changed).await;
+        assert!(!path.exists());
+        assert_eq!(
+            settings_report(control).await["timeout_normal_ms"],
+            serde_json::json!({"value": 5_000, "source": "default"})
+        );
+
+        // The three applies above each told the overlay to re-read its
+        // insets and motion.
+        for _ in 0..3 {
+            match ui_rx.try_recv().expect("settings event") {
+                UiEvent::SettingsChanged => {}
+                other => panic!("expected SettingsChanged, got {other:?}"),
+            }
+        }
+
+        // ShowSettings opens the panel without toggling it.
+        control.show_settings().await.expect("show settings");
+        match ui_rx.try_recv().expect("show event") {
+            UiEvent::ShowSettings => {}
+            other => panic!("expected ShowSettings, got {other:?}"),
+        }
+    }
+
+    async fn settings_report(control: &ControlProxy<'_>) -> serde_json::Value {
+        let json = control.settings().await.expect("settings report");
+        serde_json::from_str(&json).expect("settings json")
     }
 
     async fn exercise_rules_and_panel(

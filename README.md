@@ -290,6 +290,10 @@ this interface, not a second protocol.
 | `InvokeHistory(id: u32)` | Default action if that notification is still on screen |
 | `HistoryChanged` | Emitted when the saved list changes |
 | `TogglePanel()` | Show or hide the notification panel |
+| `ShowSettings()` | Open the panel on its settings page. Not a toggle |
+| `Settings()` | JSON of the changeable settings: effective value and source per field |
+| `SetSettings(patch: String)` | Write a settings patch: absent field unchanged, `null` resets, value overrides. Applies live |
+| `SettingsChanged` | Emitted when the running settings change |
 | `Rules()` | JSON array of saved per-app rules |
 | `SetRule(app, muted, timeout, bypass_dnd)` | Write one app's rule to `rules.toml`. `timeout` is `default`, `5s`, `10s`, or `sticky` |
 | `RulesChanged` | Emitted when the saved rules change |
@@ -302,7 +306,8 @@ is still on screen and the card offered a default action, then closes it
 with reason 2. If it is still on screen but has no default action, it is
 only dismissed. If the notification has already closed, the call does
 nothing: the app was already told. `HistoryChanged` has no arguments; read
-`History` again when it arrives.
+`History` again when it arrives. `SettingsChanged` is the same: read
+`Settings` again.
 
 ```bash
 busctl --user call org.freedesktop.Notifications /com/skyguy/DenDenMushi \
@@ -313,6 +318,10 @@ busctl --user call org.freedesktop.Notifications /com/skyguy/DenDenMushi \
   com.skyguy.DenDenMushi ClearHistory
 busctl --user get-property org.freedesktop.Notifications /com/skyguy/DenDenMushi \
   com.skyguy.DenDenMushi DoNotDisturb
+busctl --user call org.freedesktop.Notifications /com/skyguy/DenDenMushi \
+  com.skyguy.DenDenMushi Settings
+busctl --user call org.freedesktop.Notifications /com/skyguy/DenDenMushi \
+  com.skyguy.DenDenMushi SetSettings s '{"timeout_normal_ms": 9000}'
 ```
 
 The panel calls these methods. This daemon does not change quickshell
@@ -443,10 +452,28 @@ What a change does while the daemon runs:
 the namespace the daemon started with, so it is read once at startup and
 a runtime change to it is ignored.
 
-Nothing writes the overlay yet. The `SetSettings` / `Settings` members on
-`com.skyguy.DenDenMushi` and a `den-den-mushi settings` command land in
-the next phase on top of this file format and these live-apply rules;
-until then the file is edited by hand and followed.
+The control API is the writer. `SetSettings` takes a JSON object of the
+changeable fields: a field absent from it is unchanged, `null` resets it
+to the `config.toml` value, and a value overrides it. Unknown fields —
+`namespace` included — and values of the wrong type are rejected; the
+values are clamped the way `config.toml` is. The merged overlay is
+written to `settings.json` and applied live through the same path a hand
+edit takes, so the file and the running settings stay in step. A patch
+records what it sets even when the value already matches — the report
+then shows source `override` — but `SettingsChanged` is emitted only
+when the running settings change. `Settings` returns the report the
+panel and the CLI read:
+
+```json
+{"timeout_low_ms": {"value": 4000, "source": "default"},
+ "timeout_normal_ms": {"value": 9000, "source": "override"}}
+```
+
+`den-den-mushi settings` opens the panel on its settings page — the page
+itself is the next phase, so until it lands the command opens the panel
+on the notifications list. It is not a toggle, so a menu entry can run it
+while the panel is already open, and it fails with a clear error when
+the daemon is not running.
 
 ### systemd --user
 
@@ -492,4 +519,10 @@ The runtime settings above are covered by the unit tests instead: overlay
 round-trip and precedence, the atomic write and file modes, the live
 timeout change on the next notification, the history trim with its
 `HistoryChanged` signal, the persistence switch moving the file, and the
-startup namespace surviving an apply.
+startup namespace surviving an apply. The settings members run on the
+private session bus the control API is exercised on: `Settings` before
+and after, a `SetSettings` patch with a value and a `null` reset, the
+`SettingsChanged` signal, rejected patches, and the `ShowSettings` event.
+`den-den-mushi settings` was not driven with a panel on screen: the
+settings page it will open is the next phase, and today it opens the
+notifications list.
