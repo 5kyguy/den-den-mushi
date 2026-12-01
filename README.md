@@ -52,11 +52,17 @@ curl -fsSL https://raw.githubusercontent.com/5kyguy/den-den-mushi/main/scripts/i
 ```
 
 Updating re-runs the installer; uninstalling keeps the history, rules, and
-config. `DDM_BIN_DIR` and `DDM_UNIT_DIR` install elsewhere.
+config. `DDM_BIN_DIR`, `DDM_UNIT_DIR`, `DDM_DESKTOP_DIR`, and
+`DDM_ICON_DIR` install elsewhere.
+
+The installer also drops a menu entry — *Den-den-mushi* under Settings,
+running `den-den-mushi settings` — and its snail icon. The entry stays
+hidden until the binary is in the session's `PATH` (`TryExec`).
 
 On Arch, `packaging/` builds a pacman package instead — binary in
 `/usr/bin/`, the packaged unit in `/usr/lib/systemd/user/` (not enabled by
-default), license, and README:
+default), the menu entry in `/usr/share/applications/`, the icon in
+`/usr/share/icons/hicolor/scalable/apps/`, license, and README:
 
 ```bash
 git clone https://github.com/5kyguy/den-den-mushi
@@ -545,3 +551,12 @@ sets, resets, clamps, and keeps. The page widgets were not driven with a
 compositor in this session: this machine has no headless sway to run the
 repo flow on, so the gear button, the page flip, and the write-through
 clicks await the grim-capture pass.
+
+The menu entry and icon are verified the same way as they ship:
+`desktop-file-validate` passes on the entry, the SVG renders under
+`rsvg-convert` with its ink sampled back at the intended coordinates, and
+the installer's menu-entry branch ran against a fake release tarball —
+both files land mode 644 in the default directories, a tarball without
+them skips with a warning, the cache rebuilds warn instead of failing,
+and the uninstall removes them. The pacman `package()` and the release
+staging were read, not built.

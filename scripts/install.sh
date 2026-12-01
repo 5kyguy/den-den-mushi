@@ -7,14 +7,17 @@
 #   curl -fsSL ... | bash -s -- --uninstall
 #
 # Environment:
-#   DDM_VERSION    Release tag (e.g. v0.1.0) or "latest" (default)
-#   DDM_BIN_DIR    Binary directory (default: ~/.local/bin)
-#   DDM_UNIT_DIR   systemd user unit directory (default: ~/.config/systemd/user)
+#   DDM_VERSION     Release tag (e.g. v0.1.0) or "latest" (default)
+#   DDM_BIN_DIR     Binary directory (default: ~/.local/bin)
+#   DDM_UNIT_DIR    systemd user unit directory (default: ~/.config/systemd/user)
+#   DDM_DESKTOP_DIR .desktop menu entry directory (default: ~/.local/share/applications)
+#   DDM_ICON_DIR    SVG icon directory (default: ~/.local/share/icons/hicolor/scalable/apps)
 #
 # The script downloads the release tarball, verifies it against the release
-# SHA256SUMS, installs the binary and the user unit, and restarts the daemon
-# if it was running. It never installs the D-Bus activation service — see the
-# README. Uninstall keeps the history, rules, and config.
+# SHA256SUMS, installs the binary, the user unit, the menu entry, and its
+# icon, and restarts the daemon if it was running. It never installs the
+# D-Bus activation service — see the README. Uninstall keeps the history,
+# rules, and config.
 
 set -euo pipefail
 
@@ -22,6 +25,10 @@ REPO="5kyguy/den-den-mushi"
 BIN_DIR="${DDM_BIN_DIR:-${HOME}/.local/bin}"
 UNIT_DIR="${DDM_UNIT_DIR:-${HOME}/.config/systemd/user}"
 UNIT="den-den-mushi.service"
+DESKTOP_DIR="${DDM_DESKTOP_DIR:-${HOME}/.local/share/applications}"
+ICON_DIR="${DDM_ICON_DIR:-${HOME}/.local/share/icons/hicolor/scalable/apps}"
+DESKTOP="den-den-mushi.desktop"
+ICON="den-den-mushi.svg"
 work=""
 trap 'if [ -n "$work" ]; then rm -rf "$work"; fi' EXIT
 
@@ -88,6 +95,21 @@ unit_ctl() {
   systemctl --user "$@" 2>/dev/null || echo "den-den-mushi install: systemctl --user $1 failed (no session manager?)" >&2
 }
 
+refresh_caches() {
+  # The desktop database and icon cache are conveniences: a missing tool
+  # or an unwritable cache warns instead of failing, the same tolerance
+  # unit_ctl has. GTK falls back to the files themselves without them.
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$DESKTOP_DIR" 2>/dev/null \
+      || echo "den-den-mushi install: update-desktop-database failed (ignored)" >&2
+  fi
+  if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    # The cache lives per icon theme, one level above scalable/apps.
+    gtk-update-icon-cache "$(dirname "$(dirname "$ICON_DIR")")" 2>/dev/null \
+      || echo "den-den-mushi install: gtk-update-icon-cache failed (ignored)" >&2
+  fi
+}
+
 uninstall() {
   echo "Removing den-den-mushi..."
   if systemctl --user is-active --quiet "$UNIT" 2>/dev/null; then
@@ -96,9 +118,11 @@ uninstall() {
   if systemctl --user is-enabled --quiet "$UNIT" 2>/dev/null; then
     unit_ctl disable "$UNIT"
   fi
-  rm -f "${BIN_DIR}/den-den-mushi" "${UNIT_DIR}/${UNIT}"
+  rm -f "${BIN_DIR}/den-den-mushi" "${UNIT_DIR}/${UNIT}" \
+    "${DESKTOP_DIR}/${DESKTOP}" "${ICON_DIR}/${ICON}"
+  refresh_caches
   unit_ctl daemon-reload
-  echo "Removed ${BIN_DIR}/den-den-mushi and ${UNIT_DIR}/${UNIT}."
+  echo "Removed ${BIN_DIR}/den-den-mushi, ${UNIT_DIR}/${UNIT}, the menu entry, and the icon."
   echo "Kept config, rules, history, and do-not-disturb state:"
   echo "  ${XDG_CONFIG_HOME:-${HOME}/.config}/den-den-mushi/"
   echo "  ${XDG_STATE_HOME:-${HOME}/.local/state}/den-den-mushi/"
@@ -133,6 +157,18 @@ install_release() {
   install -m 755 "${work}/${tarball_dir}/den-den-mushi" "${BIN_DIR}/den-den-mushi"
   sed "s|%h/.local/bin/den-den-mushi|${BIN_DIR}/den-den-mushi|" \
     "${work}/${tarball_dir}/contrib/systemd/${UNIT}" > "${UNIT_DIR}/${UNIT}"
+
+  # The menu entry and its icon. Tarballs before v0.2.0 do not carry
+  # them; a pinned old version installs the rest and skips the entry.
+  if [ -f "${work}/${tarball_dir}/packaging/${DESKTOP}" ]; then
+    mkdir -p "$DESKTOP_DIR" "$ICON_DIR"
+    install -m 644 "${work}/${tarball_dir}/packaging/${DESKTOP}" "${DESKTOP_DIR}/${DESKTOP}"
+    install -m 644 "${work}/${tarball_dir}/packaging/${ICON}" "${ICON_DIR}/${ICON}"
+    echo "Menu entry: ${DESKTOP_DIR}/${DESKTOP}"
+  else
+    echo "den-den-mushi install: ${tag} has no menu entry; skipping it." >&2
+  fi
+  refresh_caches
   unit_ctl daemon-reload
 
   if [ "$was_active" = "1" ]; then

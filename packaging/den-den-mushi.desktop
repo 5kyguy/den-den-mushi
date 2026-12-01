@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Den-den-mushi
+GenericName=Notification settings
+Comment=Control centre for the den-den-mushi notification daemon
+Exec=den-den-mushi settings
+TryExec=den-den-mushi
+Icon=den-den-mushi
+Terminal=false
+Categories=Settings;Utility;

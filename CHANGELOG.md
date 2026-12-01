@@ -45,6 +45,14 @@ see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
   patch; the margin row's blank value follows the gaps again.
   `SettingsChanged` refreshes the page, so the CLI, a hand edit, or
   another dashboard moves its rows live.
+- A menu entry: `packaging/den-den-mushi.desktop` (Settings, running
+  `den-den-mushi settings`) and a flat snail icon
+  `packaging/den-den-mushi.svg` — a mini card in the default theme's
+  monochrome palette, fixed because a static icon cannot follow
+  `theme.json`. `install.sh` installs both (`DDM_DESKTOP_DIR`,
+  `DDM_ICON_DIR`) and rebuilds the desktop database and icon cache
+  warn-only; the pacman package installs them under `/usr/share`; the
+  release tarball carries both.
 
 ## [0.1.1] - 2026-11-12
 
