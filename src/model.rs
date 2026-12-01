@@ -65,6 +65,10 @@ pub const GLYPH_TERMINAL: &str = "\u{f018d}";
 /// nf-md-chevron_right / nf-md-chevron_down. Same Material set as the app glyphs.
 pub const GLYPH_CHEVRON_RIGHT: &str = "\u{f0142}";
 pub const GLYPH_CHEVRON_DOWN: &str = "\u{f0140}";
+/// nf-md-chevron_left. The settings page's back button.
+pub const GLYPH_CHEVRON_LEFT: &str = "\u{f0141}";
+/// nf-md-cog. The settings button in the panel header.
+pub const GLYPH_COG: &str = "\u{f0493}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Urgency {

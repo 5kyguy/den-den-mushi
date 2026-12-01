@@ -10,6 +10,7 @@ mod panel_ui;
 mod rules;
 mod server;
 mod settings;
+mod settings_ui;
 mod theme;
 mod ui;
 

@@ -140,7 +140,7 @@ pub fn store_overlay(path: &Path, overlay: &Overlay) -> Result<(), String> {
 }
 
 /// Where the effective value of a setting came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SettingSource {
     Default,
@@ -150,7 +150,7 @@ pub enum SettingSource {
 
 /// One field of the settings report: the effective value, after clamps,
 /// and where it came from.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldReport<T> {
     pub value: T,
     pub source: SettingSource,
@@ -158,7 +158,10 @@ pub struct FieldReport<T> {
 
 /// The changeable settings, effective values with their sources.
 /// `namespace` is not reported: it cannot change at runtime.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+///
+/// `Settings` serves this as JSON and the panel's settings page reads it
+/// back, so it round-trips.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsReport {
     pub timeout_low_ms: FieldReport<u64>,
     pub timeout_normal_ms: FieldReport<u64>,

@@ -228,14 +228,16 @@ panel has taken keyboard focus (`keyboard-interactivity` is on-demand,
 and only while the panel is open).
 
 The header is the app-line style title `NOTIFICATIONS`, a do-not-disturb
-switch, and `Clear all`. Turning do not disturb on colors the switch
-track with the accent and draws a thin accent line under the header.
-The search field filters the list as you type, matching the app name,
-title, and body. History is grouped by app, newest first, with a sticky
-header (glyph, uppercase name, count). A row is the title and a relative
-time, then the body clamped to two lines. Hover shows ×, which calls
-`RemoveHistory`. A click calls `InvokeHistory`. An empty list says
-`All caught up.`
+switch, a gear button, and `Clear all`. Turning do not disturb on colors
+the switch track with the accent and draws a thin accent line under the
+header. The gear flips the panel to its settings page (see
+[Runtime settings](#runtime-settings)); the page's back row flips back.
+`Clear all` is hidden on the settings page. The search field filters the
+list as you type, matching the app name, title, and body. History is
+grouped by app, newest first, with a sticky header (glyph, uppercase
+name, count). A row is the title and a relative time, then the body
+clamped to two lines. Hover shows ×, which calls `RemoveHistory`. A click
+calls `InvokeHistory`. An empty list says `All caught up.`
 
 The panel is a client of the control API below. It does not keep a
 second copy of history or of do not disturb.
@@ -469,11 +471,24 @@ panel and the CLI read:
  "timeout_normal_ms": {"value": 9000, "source": "override"}}
 ```
 
-`den-den-mushi settings` opens the panel on its settings page — the page
-itself is the next phase, so until it lands the command opens the panel
-on the notifications list. It is not a toggle, so a menu entry can run it
-while the panel is already open, and it fails with a clear error when
-the daemon is not running.
+The panel's settings page is the GUI for all of this. The gear button in
+the panel header opens it, and so does `den-den-mushi settings`, which is
+not a toggle — a menu entry can run it while the panel is already open,
+and it fails with a clear error when the daemon is not running. The
+page's rows are the DND switch, the two timeouts, the history cap, the
+persistence switch, the animation switch, and the screen margin, in the
+panel's styling. Values are read from `Settings`, and a change is written
+through `SetSettings` immediately, with no Save button, the same
+write-through the rules editor uses. Switch rows commit on toggle; spin
+rows commit on Enter or focus-out, so typing does not write on every
+keystroke. A row whose field is overridden gets a dot and a `reset`, which
+sends a `null` patch and lets `config.toml` win again. The margin row's
+blank value means follow the gaps (`auto`); typing a number pins it. A
+typed value outside the row's range is clamped to it, the same clamp the
+daemon applies. `SettingsChanged` refreshes the page, so the CLI, a hand
+edit to `settings.json`, or another dashboard moves the rows the moment
+the daemon applies the change. The per-app rules stay on the
+notifications page.
 
 ### systemd --user
 
@@ -523,6 +538,10 @@ startup namespace surviving an apply. The settings members run on the
 private session bus the control API is exercised on: `Settings` before
 and after, a `SetSettings` patch with a value and a `null` reset, the
 `SettingsChanged` signal, rejected patches, and the `ShowSettings` event.
-`den-den-mushi settings` was not driven with a panel on screen: the
-settings page it will open is the next phase, and today it opens the
-notifications list.
+The settings page's row model is unit-tested too: one-field patches and
+`null` resets parse back into the tri-state patch, the report JSON
+round-trips into the page's view of it, and the spin-commit decision
+sets, resets, clamps, and keeps. The page widgets were not driven with a
+compositor in this session: this machine has no headless sway to run the
+repo flow on, so the gear button, the page flip, and the write-through
+clicks await the grim-capture pass.

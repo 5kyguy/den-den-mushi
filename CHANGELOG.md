@@ -33,8 +33,18 @@ see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
   live; `SettingsChanged` is emitted when the running settings change;
   `ShowSettings()` opens the panel without toggling it.
 - `den-den-mushi settings` calls `ShowSettings`, with a clear error when
-  the daemon is not running. The settings page it will open is the next
-  phase; until then it opens the notifications list.
+  the daemon is not running.
+- A settings page in the panel: the gear button in the header flips the
+  panel to it, the page's back row flips back, and `ShowSettings` opens
+  the panel already on it. Its rows are the DND switch, both timeouts,
+  the history cap, the persistence switch, the animation switch, and the
+  screen margin. Values come from `Settings` and changes go through
+  `SetSettings` immediately — no Save button, like the rules editor.
+  Switch rows commit on toggle, spin rows on Enter or focus-out; a row
+  whose field is overridden gets a dot and a `reset` that sends a `null`
+  patch; the margin row's blank value follows the gaps again.
+  `SettingsChanged` refreshes the page, so the CLI, a hand edit, or
+  another dashboard moves its rows live.
 
 ## [0.1.1] - 2026-11-12
 

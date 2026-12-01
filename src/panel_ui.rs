@@ -2,17 +2,24 @@
 //!
 //! The window is a layer-shell overlay. Every read and write goes through
 //! `com.skyguy.DenDenMushi` (`History`, `ClearHistory`, `RemoveHistory`,
-//! `InvokeHistory`, `SetDoNotDisturb`, `Rules`, `SetRule`), the same object
-//! the CLI uses. `TogglePanel` is the only extra signal into this process:
-//! `den-den-mushi panel` calls it, and Esc or a click outside hides the
-//! window again.
+//! `InvokeHistory`, `SetDoNotDisturb`, `SetRule`, `Settings`,
+//! `SetSettings`), the same object the CLI uses. The page stack holds the
+//! notifications column and the settings page
+//! ([`settings_ui`]); the gear button in the header and the page's back
+//! button flip it. `TogglePanel` is the only extra signal into this
+//! process: `den-den-mushi panel` calls it, and Esc or a click outside
+//! hides the window again. `ShowSettings` opens the window on the
+//! settings page.
 
 use crate::gaps::Insets;
 use crate::history::parse_entries;
-use crate::model::{display_app, relative_time, GLYPH_CHEVRON_DOWN, GLYPH_CHEVRON_RIGHT};
+use crate::model::{
+    display_app, relative_time, GLYPH_CHEVRON_DOWN, GLYPH_CHEVRON_RIGHT, GLYPH_COG,
+};
 use crate::panel::{entry_urgency, filter_history, group_glyph, group_history, rule_rows, RuleRow};
 use crate::rules::{rules_from_json, AppRule, RuleSet, RuleTimeout};
 use crate::server::{ControlProxy, UiEvent};
+use crate::settings_ui;
 use crate::ui::{self, SlideBin};
 use futures_util::StreamExt;
 use gtk::gdk;
@@ -42,6 +49,9 @@ pub(crate) enum PanelCall {
         timeout: String,
         bypass_dnd: bool,
     },
+    /// One settings patch, as `SetSettings` JSON: a field set, or a field
+    /// reset with `null`.
+    SetSettings(String),
 }
 
 struct PanelModel {
@@ -91,6 +101,9 @@ pub(crate) struct Panel {
     clear: gtk::Button,
     dnd_switch: gtk::Switch,
     dnd_line: gtk::Box,
+    /// The notifications column and the settings page.
+    pages: gtk::Stack,
+    settings: settings_ui::SettingsPage,
     rows: Vec<HistoryRow>,
     groups: Vec<GroupMark>,
     model: Rc<RefCell<PanelModel>>,
@@ -139,6 +152,10 @@ async fn panel_client(
         .await
         .map_err(|error| error.to_string())?;
     let mut dnd = proxy.receive_do_not_disturb_changed().await;
+    let mut settings = proxy
+        .receive_settings_changed()
+        .await
+        .map_err(|error| error.to_string())?;
     push_state(&proxy, ui_tx).await;
     loop {
         tokio::select! {
@@ -164,6 +181,12 @@ async fn panel_client(
                 push_state(&proxy, ui_tx).await;
             }
             changed = dnd.next() => {
+                if changed.is_none() {
+                    return Ok(());
+                }
+                push_state(&proxy, ui_tx).await;
+            }
+            changed = settings.next() => {
                 if changed.is_none() {
                     return Ok(());
                 }
@@ -195,10 +218,18 @@ async fn push_state(proxy: &ControlProxy<'_>, ui_tx: &std::sync::mpsc::Sender<Ui
             return;
         }
     };
+    let settings_json = match proxy.settings().await {
+        Ok(json) => json,
+        Err(error) => {
+            eprintln!("den-den-mushi: panel settings: {error}");
+            return;
+        }
+    };
     let _ = ui_tx.send(UiEvent::PanelState {
         history_json,
         rules_json,
         dnd,
+        settings_json,
     });
 }
 
@@ -227,6 +258,10 @@ async fn dispatch(proxy: &ControlProxy<'_>, call: PanelCall) -> Result<(), Strin
             bypass_dnd,
         } => proxy
             .set_rule(&app, muted, &timeout, bypass_dnd)
+            .await
+            .map_err(|error| error.to_string())?,
+        PanelCall::SetSettings(patch) => proxy
+            .set_settings(&patch)
             .await
             .map_err(|error| error.to_string())?,
     }
@@ -290,6 +325,13 @@ impl Panel {
         dnd_switch.set_halign(Align::Start);
         let spacer = gtk::Box::new(Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
+        let gear = gtk::Button::new();
+        gear.add_css_class("gear");
+        gear.set_valign(Align::Center);
+        gear.set_halign(Align::End);
+        let gear_glyph = gtk::Label::new(Some(GLYPH_COG));
+        gear_glyph.set_valign(Align::Center);
+        gear.set_child(Some(&gear_glyph));
         let clear = gtk::Button::with_label("Clear all");
         clear.add_css_class("clear-all");
         clear.set_valign(Align::Center);
@@ -300,6 +342,7 @@ impl Panel {
         header.append(&dnd_label);
         header.append(&dnd_switch);
         header.append(&spacer);
+        header.append(&gear);
         header.append(&clear);
 
         let dnd_line = gtk::Box::new(Orientation::Horizontal, 0);
@@ -384,11 +427,39 @@ impl Panel {
         rules.append(&rules_button);
         rules.append(&revealer);
 
+        // The notifications column and the settings page share the header
+        // and the do-not-disturb line; the page stack flips between them.
+        let settings = settings_ui::SettingsPage::new(&calls);
+        let list_page = gtk::Box::new(Orientation::Vertical, 0);
+        list_page.append(&search);
+        list_page.append(&stack);
+        list_page.append(&rules);
+        let pages = gtk::Stack::new();
+        pages.set_vexpand(true);
+        pages.set_transition_type(gtk::StackTransitionType::SlideLeftRight);
+        pages.set_transition_duration(150);
+        pages.add_named(&list_page, Some("notifications"));
+        pages.add_named(settings.root(), Some("settings"));
+        pages.set_visible_child_name("notifications");
+
+        // The gear button and the settings page's back button flip the
+        // stack. Clear-all belongs to the notifications page only.
+        let gear_pages = pages.clone();
+        let gear_clear = clear.clone();
+        gear.connect_clicked(move |_| {
+            gear_pages.set_visible_child_name("settings");
+            gear_clear.set_visible(false);
+        });
+        let back_pages = pages.clone();
+        let back_clear = clear.clone();
+        settings.back().connect_clicked(move |_| {
+            back_pages.set_visible_child_name("notifications");
+            back_clear.set_visible(true);
+        });
+
         panel.append(&header);
         panel.append(&dnd_line);
-        panel.append(&search);
-        panel.append(&stack);
-        panel.append(&rules);
+        panel.append(&pages);
 
         let slide = SlideBin::new();
         slide.set_overflow(Overflow::Hidden);
@@ -496,6 +567,8 @@ impl Panel {
             clear,
             dnd_switch,
             dnd_line,
+            pages,
+            settings,
             rows: Vec::new(),
             groups: Vec::new(),
             model,
@@ -536,15 +609,29 @@ impl Panel {
         }
     }
 
-    /// Open without toggling: `ShowSettings` from a menu entry has to be
-    /// safe while the panel is already open. The settings page itself is
-    /// the next phase; until it lands this opens the notifications list.
-    pub(crate) fn show(&mut self) {
+    /// Open without toggling, on the settings page: `ShowSettings`, from
+    /// a menu entry or `den-den-mushi settings`, has to be safe while the
+    /// panel is already open, wherever that panel is.
+    pub(crate) fn show_settings(&mut self) {
         self.begin_open();
+        self.pages.set_visible_child_name("settings");
+        self.clear.set_visible(false);
     }
 
-    pub(crate) fn set_state(&mut self, history_json: &str, rules_json: &str, dnd: bool) {
+    pub(crate) fn set_state(
+        &mut self,
+        history_json: &str,
+        rules_json: &str,
+        dnd: bool,
+        settings_json: &str,
+    ) {
         self.apply_dnd(dnd);
+        // The settings page follows every snapshot, so `SettingsChanged`
+        // from any writer — the CLI, another dashboard, this page —
+        // refreshes it.
+        if let Some(report) = settings_ui::parse_report(settings_json) {
+            self.settings.update(&report, dnd);
+        }
         let history = match parse_entries(history_json) {
             Ok(entries) => entries,
             Err(error) => {
@@ -634,6 +721,12 @@ impl Panel {
     fn begin_open(&mut self) {
         if self.target_open && self.motion.is_none() {
             return;
+        }
+        if !self.target_open {
+            // A fresh open starts on the notifications page. This is the
+            // toggle path: `show_settings` flips right after this call.
+            self.pages.set_visible_child_name("notifications");
+            self.clear.set_visible(true);
         }
         if !self.motion_enabled {
             self.close_requested.set(false);

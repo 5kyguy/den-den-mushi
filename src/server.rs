@@ -30,18 +30,18 @@ pub enum UiEvent {
     ReloadTheme,
     /// `den-den-mushi panel` asked the overlay to show or hide.
     TogglePanel,
-    /// `ShowSettings` asked for the panel on its settings page. The page
-    /// itself is the next phase; until it lands the panel opens on the
-    /// notifications list.
+    /// `ShowSettings` asked for the panel on its settings page.
     ShowSettings,
     /// Settings changed at runtime. The overlay re-reads the shared
     /// settings for insets and motion.
     SettingsChanged,
-    /// Latest history, rules, and do-not-disturb, from the control API.
+    /// Latest history, rules, do-not-disturb, and settings report, from
+    /// the control API.
     PanelState {
         history_json: String,
         rules_json: String,
         dnd: bool,
+        settings_json: String,
     },
 }
 
@@ -367,9 +367,8 @@ impl Controller {
 
     /// Open the panel on its settings page, without toggling.
     ///
-    /// The settings page itself is the next phase; until it lands this
-    /// opens the panel on the notifications list. A menu entry can call
-    /// it safely while the panel is already open.
+    /// A menu entry or `den-den-mushi settings` can call it safely while
+    /// the panel is already open, wherever that panel is.
     fn show_settings(&self) {
         eprintln!("den-den-mushi: show settings");
         let _ = self.shared.ui_tx.send(UiEvent::ShowSettings);
