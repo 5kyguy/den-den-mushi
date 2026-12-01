@@ -236,12 +236,13 @@ and out over 140ms. Esc closes it, and so does a click outside once the
 panel has taken keyboard focus (`keyboard-interactivity` is on-demand,
 and only while the panel is open).
 
-The header is the app-line style title `NOTIFICATIONS`, a do-not-disturb
-switch, a gear button, and `Clear all`. Turning do not disturb on colors
-the switch track with the accent and draws a thin accent line under the
-header. The gear flips the panel to its settings page (see
-[Runtime settings](#runtime-settings)); the page's back row flips back.
-`Clear all` is hidden on the settings page. The search field filters the
+The header is the app-line style title, a do-not-disturb switch, a gear
+button, and `Clear all`. The title names the page: `NOTIFICATIONS`, or
+`SETTINGS` on the settings page the gear flips to (see
+[Runtime settings](#runtime-settings)); the page's back row flips back,
+and `Clear all` is hidden there. Turning do not disturb on colors the
+switch track with the accent and draws a thin accent line under the
+header. The search field filters the
 list as you type, matching the app name, title, and body. History is
 grouped by app, newest first, with a sticky header (glyph, uppercase
 name, count). A row is the title and a relative time, then the body
@@ -523,6 +524,11 @@ the template into r2-d2's `config/theme/templates/`, register it in
 `templates.toml`, and let `r2-d2-theme-apply` fill the dark roles. The
 running daemon follows `$XDG_STATE_HOME/r2-d2/theme.json`, the rendered
 stylesheet, and `den-den-mushi reload` / `SIGUSR1`.
+
+A release that changes the template needs that copy repeated. A rendered
+`~/.config/den-den-mushi/style.css` is read before the stylesheet built
+into the binary, so a stale copy keeps the old look — unstyled new
+widgets — even on a new binary.
 
 ## What was verified
 

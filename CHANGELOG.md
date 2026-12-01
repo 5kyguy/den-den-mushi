@@ -18,6 +18,13 @@ see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
   case `den-den-mushi settings` never spawned and clicking the entry did
   nothing.
 
+### Changed
+
+- The panel's header title names the page: `SETTINGS` while the settings
+  page is showing, `NOTIFICATIONS` otherwise, so the page's back row no
+  longer repeats the header. The page flip and the header pieces that
+  follow it go through one helper.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

@@ -99,6 +99,8 @@ pub(crate) struct Panel {
     pin_count: gtk::Label,
     rules_box: gtk::Box,
     clear: gtk::Button,
+    /// The header title, which names the page on show.
+    title: gtk::Label,
     dnd_switch: gtk::Switch,
     dnd_line: gtk::Box,
     /// The notifications column and the settings page.
@@ -443,18 +445,19 @@ impl Panel {
         pages.set_visible_child_name("notifications");
 
         // The gear button and the settings page's back button flip the
-        // stack. Clear-all belongs to the notifications page only.
+        // stack. Clear-all belongs to the notifications page only, and
+        // the title names the page.
         let gear_pages = pages.clone();
         let gear_clear = clear.clone();
+        let gear_title = title.clone();
         gear.connect_clicked(move |_| {
-            gear_pages.set_visible_child_name("settings");
-            gear_clear.set_visible(false);
+            show_page(&gear_pages, &gear_clear, &gear_title, true);
         });
         let back_pages = pages.clone();
         let back_clear = clear.clone();
+        let back_title = title.clone();
         settings.back().connect_clicked(move |_| {
-            back_pages.set_visible_child_name("notifications");
-            back_clear.set_visible(true);
+            show_page(&back_pages, &back_clear, &back_title, false);
         });
 
         panel.append(&header);
@@ -565,6 +568,7 @@ impl Panel {
             pin_count,
             rules_box,
             clear,
+            title,
             dnd_switch,
             dnd_line,
             pages,
@@ -614,8 +618,7 @@ impl Panel {
     /// panel is already open, wherever that panel is.
     pub(crate) fn show_settings(&mut self) {
         self.begin_open();
-        self.pages.set_visible_child_name("settings");
-        self.clear.set_visible(false);
+        show_page(&self.pages, &self.clear, &self.title, true);
     }
 
     pub(crate) fn set_state(
@@ -725,8 +728,7 @@ impl Panel {
         if !self.target_open {
             // A fresh open starts on the notifications page. This is the
             // toggle path: `show_settings` flips right after this call.
-            self.pages.set_visible_child_name("notifications");
-            self.clear.set_visible(true);
+            show_page(&self.pages, &self.clear, &self.title, false);
         }
         if !self.motion_enabled {
             self.close_requested.set(false);
@@ -956,6 +958,22 @@ fn pointer_outside(widget: &impl IsA<gtk::Widget>) -> bool {
         return false;
     }
     !ui::pointer_over(widget)
+}
+
+/// Flip the page stack and the header pieces that follow it: clear-all
+/// belongs to the notifications page, and the title names the page.
+fn show_page(pages: &gtk::Stack, clear: &gtk::Button, title: &gtk::Label, settings: bool) {
+    pages.set_visible_child_name(if settings {
+        "settings"
+    } else {
+        "notifications"
+    });
+    clear.set_visible(!settings);
+    title.set_text(if settings {
+        "SETTINGS"
+    } else {
+        "NOTIFICATIONS"
+    });
 }
 
 fn header_widgets(pinned: bool) -> (gtk::Box, gtk::Label, gtk::Label, gtk::Label) {
