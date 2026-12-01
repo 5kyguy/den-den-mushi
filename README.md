@@ -56,8 +56,10 @@ config. `DDM_BIN_DIR`, `DDM_UNIT_DIR`, `DDM_DESKTOP_DIR`, and
 `DDM_ICON_DIR` install elsewhere.
 
 The installer also drops a menu entry — *Den-den-mushi* under Settings,
-running `den-den-mushi settings` — and its snail icon. The entry stays
-hidden until the binary is in the session's `PATH` (`TryExec`).
+running `den-den-mushi settings` — and its snail icon. The entry's `Exec`
+and `TryExec` are rewritten to the absolute install path, the same rewrite
+the unit's `ExecStart` gets, so the entry works from a launcher whose
+`PATH` does not carry the binary.
 
 On Arch, `packaging/` builds a pacman package instead — binary in
 `/usr/bin/`, the packaged unit in `/usr/lib/systemd/user/` (not enabled by
@@ -557,7 +559,9 @@ The menu entry and icon are verified the same way as they ship:
 `desktop-file-validate` passes on the entry, the SVG renders under
 `rsvg-convert` with its ink sampled back at the intended coordinates, and
 the installer's menu-entry branch ran against a fake release tarball —
-both files land mode 644 in the default directories, a tarball without
+both files land mode 644 in the default directories, the entry's `Exec`
+and `TryExec` come out rewritten to the absolute binary path (validated
+again in that form), a tarball without
 them skips with a warning, the cache rebuilds warn instead of failing,
 and the uninstall removes them. The pacman `package()` and the release
 staging were read, not built.

@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 GitHub Releases for each version are published from the matching section below;
 see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
 
+## [Unreleased]
+
+### Fixed
+
+- The installed menu entry's `Exec` and `TryExec` are rewritten to the
+  absolute binary path, like the unit's `ExecStart`. A launcher started
+  at login can carry a `PATH` without the install directory, in which
+  case `den-den-mushi settings` never spawned and clicking the entry did
+  nothing.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

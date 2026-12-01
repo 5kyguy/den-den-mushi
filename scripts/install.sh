@@ -162,7 +162,14 @@ install_release() {
   # them; a pinned old version installs the rest and skips the entry.
   if [ -f "${work}/${tarball_dir}/packaging/${DESKTOP}" ]; then
     mkdir -p "$DESKTOP_DIR" "$ICON_DIR"
-    install -m 644 "${work}/${tarball_dir}/packaging/${DESKTOP}" "${DESKTOP_DIR}/${DESKTOP}"
+    # The entry's Exec and TryExec are rewritten to the absolute binary
+    # path, the same rewrite the unit gets: a launcher started at login
+    # can carry a PATH without BIN_DIR, and a PATH-relative entry then
+    # never spawns.
+    sed -e "s|^Exec=.*|Exec=${BIN_DIR}/den-den-mushi settings|" \
+        -e "s|^TryExec=.*|TryExec=${BIN_DIR}/den-den-mushi|" \
+        "${work}/${tarball_dir}/packaging/${DESKTOP}" > "${DESKTOP_DIR}/${DESKTOP}"
+    chmod 644 "${DESKTOP_DIR}/${DESKTOP}"
     install -m 644 "${work}/${tarball_dir}/packaging/${ICON}" "${ICON_DIR}/${ICON}"
     echo "Menu entry: ${DESKTOP_DIR}/${DESKTOP}"
   else
