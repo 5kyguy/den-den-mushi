@@ -74,7 +74,8 @@ registration reopens; until then the PKGBUILD ships in the repo and as a
 release asset.
 
 Releases are tagged `vX.Y.Z`, the version from `Cargo.toml`, and carry a
-prebuilt binary tarball, the `PKGBUILD`, and `SHA256SUMS` on GitHub. Cutting
+prebuilt binary tarball (the binary, `contrib/`, the menu entry and icon,
+README, and LICENSE), the `PKGBUILD`, and `SHA256SUMS` on GitHub. Cutting
 one: bump the version in `Cargo.toml`, add the matching `CHANGELOG.md`
 section, then tag and push — CI (`.github/workflows/release.yml`) builds and
 publishes the release from the changelog:
@@ -560,3 +561,13 @@ both files land mode 644 in the default directories, a tarball without
 them skips with a warning, the cache rebuilds warn instead of failing,
 and the uninstall removes them. The pacman `package()` and the release
 staging were read, not built.
+
+The installer itself then ran end to end against the real v0.1.1 release,
+with every `DDM_*` directory under a scratch path and no session bus
+reachable, so the live desktop was never touched: download,
+`SHA256SUMS` verification, binary and unit install, the menu-entry skip
+warning for a tarball that predates it, warn-only cache and `systemctl`
+steps, and a full uninstall that removed everything it had written.
+v0.2.0 — the CI build, the release assets, the tag push, and the AUR
+publish — happens after this repo is pushed; nothing was released from
+here.

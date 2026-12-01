@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 GitHub Releases for each version are published from the matching section below;
 see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-01
 
 ### Added
 
@@ -76,5 +76,6 @@ Initial release.
 - Do-not-disturb, history, and dismiss-all controls.
 - AUR packaging (`den-den-mushi`), MIT license, and release scripts.
 
+[0.2.0]: https://github.com/5kyguy/den-den-mushi/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/5kyguy/den-den-mushi/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/5kyguy/den-den-mushi/releases/tag/v0.1.0
