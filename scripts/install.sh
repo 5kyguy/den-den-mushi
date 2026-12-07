@@ -10,14 +10,14 @@
 #   DDM_VERSION     Release tag (e.g. v0.1.0) or "latest" (default)
 #   DDM_BIN_DIR     Binary directory (default: ~/.local/bin)
 #   DDM_UNIT_DIR    systemd user unit directory (default: ~/.config/systemd/user)
-#   DDM_DESKTOP_DIR .desktop menu entry directory (default: ~/.local/share/applications)
-#   DDM_ICON_DIR    SVG icon directory (default: ~/.local/share/icons/hicolor/scalable/apps)
+#   DDM_DESKTOP_DIR Legacy .desktop directory (default: ~/.local/share/applications)
+#   DDM_ICON_DIR    Legacy SVG icon directory (default: ~/.local/share/icons/hicolor/scalable/apps)
 #
 # The script downloads the release tarball, verifies it against the release
-# SHA256SUMS, installs the binary, the user unit, the menu entry, and its
-# icon, and restarts the daemon if it was running. It never installs the
-# D-Bus activation service — see the README. Uninstall keeps the history,
-# rules, and config.
+# SHA256SUMS, installs the binary and the user unit, and restarts the daemon
+# if it was running. It never installs the D-Bus activation service — see the
+# README. Uninstall keeps the history, rules, and config. A leftover menu
+# entry and icon from v0.2.0 are removed on install and on uninstall.
 
 set -euo pipefail
 
@@ -110,6 +110,13 @@ refresh_caches() {
   fi
 }
 
+# The v0.2.0 settings menu entry and icon are gone; drop leftovers so a
+# launcher does not keep a dead entry after an upgrade.
+remove_legacy_menu() {
+  rm -f "${DESKTOP_DIR}/${DESKTOP}" "${ICON_DIR}/${ICON}"
+  refresh_caches
+}
+
 uninstall() {
   echo "Removing den-den-mushi..."
   if systemctl --user is-active --quiet "$UNIT" 2>/dev/null; then
@@ -118,11 +125,10 @@ uninstall() {
   if systemctl --user is-enabled --quiet "$UNIT" 2>/dev/null; then
     unit_ctl disable "$UNIT"
   fi
-  rm -f "${BIN_DIR}/den-den-mushi" "${UNIT_DIR}/${UNIT}" \
-    "${DESKTOP_DIR}/${DESKTOP}" "${ICON_DIR}/${ICON}"
-  refresh_caches
+  rm -f "${BIN_DIR}/den-den-mushi" "${UNIT_DIR}/${UNIT}"
+  remove_legacy_menu
   unit_ctl daemon-reload
-  echo "Removed ${BIN_DIR}/den-den-mushi, ${UNIT_DIR}/${UNIT}, the menu entry, and the icon."
+  echo "Removed ${BIN_DIR}/den-den-mushi, ${UNIT_DIR}/${UNIT}, and any leftover menu entry."
   echo "Kept config, rules, history, and do-not-disturb state:"
   echo "  ${XDG_CONFIG_HOME:-${HOME}/.config}/den-den-mushi/"
   echo "  ${XDG_STATE_HOME:-${HOME}/.local/state}/den-den-mushi/"
@@ -158,24 +164,7 @@ install_release() {
   sed "s|%h/.local/bin/den-den-mushi|${BIN_DIR}/den-den-mushi|" \
     "${work}/${tarball_dir}/contrib/systemd/${UNIT}" > "${UNIT_DIR}/${UNIT}"
 
-  # The menu entry and its icon. Tarballs before v0.2.0 do not carry
-  # them; a pinned old version installs the rest and skips the entry.
-  if [ -f "${work}/${tarball_dir}/packaging/${DESKTOP}" ]; then
-    mkdir -p "$DESKTOP_DIR" "$ICON_DIR"
-    # The entry's Exec and TryExec are rewritten to the absolute binary
-    # path, the same rewrite the unit gets: a launcher started at login
-    # can carry a PATH without BIN_DIR, and a PATH-relative entry then
-    # never spawns.
-    sed -e "s|^Exec=.*|Exec=${BIN_DIR}/den-den-mushi settings|" \
-        -e "s|^TryExec=.*|TryExec=${BIN_DIR}/den-den-mushi|" \
-        "${work}/${tarball_dir}/packaging/${DESKTOP}" > "${DESKTOP_DIR}/${DESKTOP}"
-    chmod 644 "${DESKTOP_DIR}/${DESKTOP}"
-    install -m 644 "${work}/${tarball_dir}/packaging/${ICON}" "${ICON_DIR}/${ICON}"
-    echo "Menu entry: ${DESKTOP_DIR}/${DESKTOP}"
-  else
-    echo "den-den-mushi install: ${tag} has no menu entry; skipping it." >&2
-  fi
-  refresh_caches
+  remove_legacy_menu
   unit_ctl daemon-reload
 
   if [ "$was_active" = "1" ]; then

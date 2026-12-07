@@ -10,20 +10,21 @@ see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
 
 ## [Unreleased]
 
-### Fixed
+### Removed
 
-- The installed menu entry's `Exec` and `TryExec` are rewritten to the
-  absolute binary path, like the unit's `ExecStart`. A launcher started
-  at login can carry a `PATH` without the install directory, in which
-  case `den-den-mushi settings` never spawned and clicking the entry did
-  nothing.
+- The panel's GTK settings page, the gear button that flipped to it, and
+  the `ShowSettings` control-API member. Runtime settings stay on the
+  bus (`Settings` / `SetSettings`); the GUI for them lives in the r2-d2
+  quickshell panel instead.
+- The Settings menu entry (`packaging/den-den-mushi.desktop`). Install
+  and uninstall drop any leftover entry and icon from v0.2.0.
 
 ### Changed
 
-- The panel's header title names the page: `SETTINGS` while the settings
-  page is showing, `NOTIFICATIONS` otherwise, so the page's back row no
-  longer repeats the header. The page flip and the header pieces that
-  follow it go through one helper.
+- `den-den-mushi settings` prints the settings report (effective value
+  and source per field). `settings set FIELD VALUE` and
+  `settings reset FIELD` write through `SetSettings`; `--json` prints
+  the report verbatim.
 
 ## [0.2.0] - 2026-12-01
 

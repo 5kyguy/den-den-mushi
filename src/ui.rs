@@ -248,16 +248,12 @@ impl Shell {
                 UiEvent::Dismiss { id } => self.begin_leave(id),
                 UiEvent::ReloadTheme => self.reload_theme(),
                 UiEvent::TogglePanel => self.panel.toggle(),
-                UiEvent::ShowSettings => self.panel.show_settings(),
                 UiEvent::SettingsChanged => self.settings_changed(),
                 UiEvent::PanelState {
                     history_json,
                     rules_json,
                     dnd,
-                    settings_json,
-                } => self
-                    .panel
-                    .set_state(&history_json, &rules_json, dnd, &settings_json),
+                } => self.panel.set_state(&history_json, &rules_json, dnd),
             }
         }
 

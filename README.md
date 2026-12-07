@@ -52,19 +52,13 @@ curl -fsSL https://raw.githubusercontent.com/5kyguy/den-den-mushi/main/scripts/i
 ```
 
 Updating re-runs the installer; uninstalling keeps the history, rules, and
-config. `DDM_BIN_DIR`, `DDM_UNIT_DIR`, `DDM_DESKTOP_DIR`, and
-`DDM_ICON_DIR` install elsewhere.
-
-The installer also drops a menu entry — *Den-den-mushi* under Settings,
-running `den-den-mushi settings` — and its snail icon. The entry's `Exec`
-and `TryExec` are rewritten to the absolute install path, the same rewrite
-the unit's `ExecStart` gets, so the entry works from a launcher whose
-`PATH` does not carry the binary.
+config. `DDM_BIN_DIR` and `DDM_UNIT_DIR` install elsewhere.
+`DDM_DESKTOP_DIR` and `DDM_ICON_DIR` still name the paths where a leftover
+v0.2.0 menu entry and icon are removed on install and uninstall.
 
 On Arch, `packaging/` builds a pacman package instead — binary in
 `/usr/bin/`, the packaged unit in `/usr/lib/systemd/user/` (not enabled by
-default), the menu entry in `/usr/share/applications/`, the icon in
-`/usr/share/icons/hicolor/scalable/apps/`, license, and README:
+default), license, and README:
 
 ```bash
 git clone https://github.com/5kyguy/den-den-mushi
@@ -76,11 +70,12 @@ registration reopens; until then the PKGBUILD ships in the repo and as a
 release asset.
 
 Releases are tagged `vX.Y.Z`, the version from `Cargo.toml`, and carry a
-prebuilt binary tarball (the binary, `contrib/`, the menu entry and icon,
-README, and LICENSE), the `PKGBUILD`, and `SHA256SUMS` on GitHub. Cutting
-one: bump the version in `Cargo.toml`, add the matching `CHANGELOG.md`
-section, then tag and push — CI (`.github/workflows/release.yml`) builds and
-publishes the release from the changelog:
+prebuilt binary tarball (the binary, `contrib/`, the snail SVG under
+`packaging/`, README, and LICENSE), the `PKGBUILD`, and `SHA256SUMS` on
+GitHub. Cutting one: bump the version in `Cargo.toml`, add the matching
+`CHANGELOG.md` section, then tag and push — CI
+(`.github/workflows/release.yml`) builds and publishes the release from the
+changelog:
 
 ```bash
 git tag vX.Y.Z && git push origin main vX.Y.Z
@@ -236,18 +231,15 @@ and out over 140ms. Esc closes it, and so does a click outside once the
 panel has taken keyboard focus (`keyboard-interactivity` is on-demand,
 and only while the panel is open).
 
-The header is the app-line style title, a do-not-disturb switch, a gear
-button, and `Clear all`. The title names the page: `NOTIFICATIONS`, or
-`SETTINGS` on the settings page the gear flips to (see
-[Runtime settings](#runtime-settings)); the page's back row flips back,
-and `Clear all` is hidden there. Turning do not disturb on colors the
-switch track with the accent and draws a thin accent line under the
-header. The search field filters the
-list as you type, matching the app name, title, and body. History is
-grouped by app, newest first, with a sticky header (glyph, uppercase
-name, count). A row is the title and a relative time, then the body
-clamped to two lines. Hover shows ×, which calls `RemoveHistory`. A click
-calls `InvokeHistory`. An empty list says `All caught up.`
+The header is the app-line style title (`NOTIFICATIONS`), a do-not-disturb
+switch, and `Clear all`. Turning do not disturb on colors the switch track
+with the accent and draws a thin accent line under the header. The search
+field filters the list as you type, matching the app name, title, and
+body. History is grouped by app, newest first, with a sticky header
+(glyph, uppercase name, count). A row is the title and a relative time,
+then the body clamped to two lines. Hover shows ×, which calls
+`RemoveHistory`. A click calls `InvokeHistory`. An empty list says
+`All caught up.`
 
 The panel is a client of the control API below. It does not keep a
 second copy of history or of do not disturb.
@@ -302,7 +294,6 @@ this interface, not a second protocol.
 | `InvokeHistory(id: u32)` | Default action if that notification is still on screen |
 | `HistoryChanged` | Emitted when the saved list changes |
 | `TogglePanel()` | Show or hide the notification panel |
-| `ShowSettings()` | Open the panel on its settings page. Not a toggle |
 | `Settings()` | JSON of the changeable settings: effective value and source per field |
 | `SetSettings(patch: String)` | Write a settings patch: absent field unchanged, `null` resets, value overrides. Applies live |
 | `SettingsChanged` | Emitted when the running settings change |
@@ -473,32 +464,22 @@ written to `settings.json` and applied live through the same path a hand
 edit takes, so the file and the running settings stay in step. A patch
 records what it sets even when the value already matches — the report
 then shows source `override` — but `SettingsChanged` is emitted only
-when the running settings change. `Settings` returns the report the
-panel and the CLI read:
+when the running settings change. `Settings` returns the report the CLI
+and any dashboard read:
 
 ```json
 {"timeout_low_ms": {"value": 4000, "source": "default"},
  "timeout_normal_ms": {"value": 9000, "source": "override"}}
 ```
 
-The panel's settings page is the GUI for all of this. The gear button in
-the panel header opens it, and so does `den-den-mushi settings`, which is
-not a toggle — a menu entry can run it while the panel is already open,
-and it fails with a clear error when the daemon is not running. The
-page's rows are the DND switch, the two timeouts, the history cap, the
-persistence switch, the animation switch, and the screen margin, in the
-panel's styling. Values are read from `Settings`, and a change is written
-through `SetSettings` immediately, with no Save button, the same
-write-through the rules editor uses. Switch rows commit on toggle; spin
-rows commit on Enter or focus-out, so typing does not write on every
-keystroke. A row whose field is overridden gets a dot and a `reset`, which
-sends a `null` patch and lets `config.toml` win again. The margin row's
-blank value means follow the gaps (`auto`); typing a number pins it. A
-typed value outside the row's range is clamped to it, the same clamp the
-daemon applies. `SettingsChanged` refreshes the page, so the CLI, a hand
-edit to `settings.json`, or another dashboard moves the rows the moment
-the daemon applies the change. The per-app rules stay on the
-notifications page.
+`den-den-mushi settings` prints the report (effective value and source per
+field). `settings set FIELD VALUE` and `settings reset FIELD` write through
+`SetSettings`; `--json` prints the report verbatim. On r2-d2 the GUI for
+these fields is the quickshell notifications panel (the snail bar widget),
+which talks to the same control API through `r2-d2-notification-settings`.
+A dashboard, the CLI, or a hand edit to `settings.json` all move the
+running settings the moment the daemon applies the change. The per-app
+rules stay in the notification history panel.
 
 ### systemd --user
 
@@ -552,32 +533,16 @@ timeout change on the next notification, the history trim with its
 startup namespace surviving an apply. The settings members run on the
 private session bus the control API is exercised on: `Settings` before
 and after, a `SetSettings` patch with a value and a `null` reset, the
-`SettingsChanged` signal, rejected patches, and the `ShowSettings` event.
-The settings page's row model is unit-tested too: one-field patches and
-`null` resets parse back into the tri-state patch, the report JSON
-round-trips into the page's view of it, and the spin-commit decision
-sets, resets, clamps, and keeps. The page widgets were not driven with a
-compositor in this session: this machine has no headless sway to run the
-repo flow on, so the gear button, the page flip, and the write-through
-clicks await the grim-capture pass.
-
-The menu entry and icon are verified the same way as they ship:
-`desktop-file-validate` passes on the entry, the SVG renders under
-`rsvg-convert` with its ink sampled back at the intended coordinates, and
-the installer's menu-entry branch ran against a fake release tarball —
-both files land mode 644 in the default directories, the entry's `Exec`
-and `TryExec` come out rewritten to the absolute binary path (validated
-again in that form), a tarball without
-them skips with a warning, the cache rebuilds warn instead of failing,
-and the uninstall removes them. The pacman `package()` and the release
-staging were read, not built.
+`SettingsChanged` signal, and rejected patches. The CLI parser for
+`settings` / `settings set` / `settings reset` and the human-readable
+report formatter are unit-tested too.
 
 The installer itself then ran end to end against the real v0.1.1 release,
 with every `DDM_*` directory under a scratch path and no session bus
 reachable, so the live desktop was never touched: download,
-`SHA256SUMS` verification, binary and unit install, the menu-entry skip
-warning for a tarball that predates it, warn-only cache and `systemctl`
-steps, and a full uninstall that removed everything it had written.
-v0.2.0 — the CI build, the release assets, the tag push, and the AUR
-publish — happens after this repo is pushed; nothing was released from
-here.
+`SHA256SUMS` verification, binary and unit install, warn-only
+`systemctl` steps, and a full uninstall that removed everything it had
+written. Later installs also drop any leftover v0.2.0 menu entry and
+icon. A release cut — the CI build, the release assets, the tag push,
+and the AUR publish — happens after this repo is pushed; nothing was
+released from here.

@@ -30,18 +30,14 @@ pub enum UiEvent {
     ReloadTheme,
     /// `den-den-mushi panel` asked the overlay to show or hide.
     TogglePanel,
-    /// `ShowSettings` asked for the panel on its settings page.
-    ShowSettings,
     /// Settings changed at runtime. The overlay re-reads the shared
     /// settings for insets and motion.
     SettingsChanged,
-    /// Latest history, rules, do-not-disturb, and settings report, from
-    /// the control API.
+    /// Latest history, rules, and do-not-disturb, from the control API.
     PanelState {
         history_json: String,
         rules_json: String,
         dnd: bool,
-        settings_json: String,
     },
 }
 
@@ -365,15 +361,6 @@ impl Controller {
         let _ = self.shared.ui_tx.send(UiEvent::TogglePanel);
     }
 
-    /// Open the panel on its settings page, without toggling.
-    ///
-    /// A menu entry or `den-den-mushi settings` can call it safely while
-    /// the panel is already open, wherever that panel is.
-    fn show_settings(&self) {
-        eprintln!("den-den-mushi: show settings");
-        let _ = self.shared.ui_tx.send(UiEvent::ShowSettings);
-    }
-
     /// The changeable settings, effective values with their sources, as
     /// JSON: `{"timeout_low_ms": {"value": 4000, "source": "default"}, ...}`.
     ///
@@ -469,7 +456,6 @@ pub trait Control {
     fn remove_history(&self, id: u32) -> zbus::Result<()>;
     fn invoke_history(&self, id: u32) -> zbus::Result<()>;
     fn toggle_panel(&self) -> zbus::Result<()>;
-    fn show_settings(&self) -> zbus::Result<()>;
     fn settings(&self) -> zbus::Result<String>;
     fn set_settings(&self, json: &str) -> zbus::Result<()>;
     fn rules(&self) -> zbus::Result<String>;
@@ -2244,19 +2230,6 @@ mod tests {
     }
 
     #[test]
-    fn show_settings_is_not_a_toggle() {
-        let (shared, ui_rx, _signals) = test_shared();
-        Controller {
-            shared: Arc::clone(&shared),
-        }
-        .show_settings();
-        match ui_rx.try_recv().expect("show event") {
-            UiEvent::ShowSettings => {}
-            other => panic!("expected ShowSettings, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn apply_settings_persistence_switch_moves_the_file() {
         let _state = StateDir::lock();
         let dir = std::env::temp_dir().join(format!(
@@ -2763,13 +2736,6 @@ mod tests {
                 UiEvent::SettingsChanged => {}
                 other => panic!("expected SettingsChanged, got {other:?}"),
             }
-        }
-
-        // ShowSettings opens the panel without toggling it.
-        control.show_settings().await.expect("show settings");
-        match ui_rx.try_recv().expect("show event") {
-            UiEvent::ShowSettings => {}
-            other => panic!("expected ShowSettings, got {other:?}"),
         }
     }
 

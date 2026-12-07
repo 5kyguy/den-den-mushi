@@ -10,13 +10,13 @@ mod panel_ui;
 mod rules;
 mod server;
 mod settings;
-mod settings_ui;
 mod theme;
 mod ui;
 
 use cli::{
-    format_dnd, format_history, next_dnd, parse_dismiss_all, parse_dnd_args, parse_history_args,
-    parse_invoke_args, parse_panel_args, parse_settings_args, DndArgs, HistoryArgs,
+    format_dnd, format_history, format_settings, next_dnd, parse_dismiss_all, parse_dnd_args,
+    parse_history_args, parse_invoke_args, parse_panel_args, parse_settings_args, settings_patch,
+    settings_reset_patch, DndArgs, HistoryArgs, SettingsAction, SettingsArgs,
 };
 use futures_util::StreamExt;
 use history::parse_entries;
@@ -92,11 +92,14 @@ fn main() {
         Some("settings") => {
             let rest: Vec<String> = args.collect();
             let refs: Vec<&str> = rest.iter().map(String::as_str).collect();
-            if let Err(error) = parse_settings_args(&refs) {
-                eprintln!("den-den-mushi: {error}");
-                std::process::exit(2);
-            }
-            if let Err(error) = show_settings() {
+            let parsed = match parse_settings_args(&refs) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    eprintln!("den-den-mushi: {error}");
+                    std::process::exit(2);
+                }
+            };
+            if let Err(error) = settings_cmd(parsed) {
                 eprintln!("den-den-mushi: {error}");
                 std::process::exit(1);
             }
@@ -160,7 +163,13 @@ Usage:
   den-den-mushi history clear
                              Delete saved notifications
   den-den-mushi panel        Show or hide the notification panel
-  den-den-mushi settings     Open the panel on its settings page
+  den-den-mushi settings [--json]
+                             Show the runtime settings and where each comes from
+  den-den-mushi settings set FIELD VALUE
+                             Override a field: timeout_low_ms, timeout_normal_ms,
+                             history_max, history_persist, motion, margin
+  den-den-mushi settings reset FIELD
+                             Remove a field's override; config.toml wins again
   den-den-mushi dnd          Toggle do not disturb
   den-den-mushi dnd on|off|toggle|status [--json] [--watch]
   den-den-mushi reload       Reread the theme (also SIGUSR1)
@@ -173,8 +182,8 @@ history. `--watch` prints the current state, then another line whenever
 it changes, and exits on SIGINT or a closed pipe.
 
 These commands call com.skyguy.DenDenMushi on the session bus
-(Dismiss, Invoke, History, ClearHistory, TogglePanel, ShowSettings,
-Settings, SetSettings, SetDoNotDisturb, and the DoNotDisturb property).
+(Dismiss, Invoke, History, ClearHistory, TogglePanel, Settings,
+SetSettings, SetDoNotDisturb, and the DoNotDisturb property).
 The panel is a client of that same object."
     );
 }
@@ -333,17 +342,35 @@ fn toggle_panel() -> Result<(), String> {
     })
 }
 
-/// `den-den-mushi settings`: open the panel on its settings page. A menu
-/// entry runs this, so the failure when the daemon is down has to say
-/// that plainly.
-fn show_settings() -> Result<(), String> {
-    runtime().block_on(async {
+/// `den-den-mushi settings`: the report, or one field written through
+/// `SetSettings`. A dashboard runs these, so the failure when the daemon
+/// is down has to say that plainly. A write prints the report it produced,
+/// so a script reads the clamped value back without a second call.
+fn settings_cmd(args: SettingsArgs) -> Result<(), String> {
+    let json = runtime().block_on(async {
         let connection = session().await?;
         let proxy = ControlProxy::new(&connection)
             .await
             .map_err(|error| error.to_string())?;
-        proxy.show_settings().await.map_err(control_error)
-    })
+        match &args.action {
+            SettingsAction::Show => {}
+            SettingsAction::Set(field, value) => {
+                let patch = settings_patch(field, value)?;
+                proxy.set_settings(&patch).await.map_err(control_error)?;
+            }
+            SettingsAction::Reset(field) => {
+                proxy
+                    .set_settings(&settings_reset_patch(field))
+                    .await
+                    .map_err(control_error)?;
+            }
+        }
+        proxy.settings().await.map_err(control_error)
+    })?;
+    let report =
+        serde_json::from_str(&json).map_err(|error| format!("bad settings report: {error}"))?;
+    let _ = print_line(&format_settings(&report, args.json));
+    Ok(())
 }
 
 /// A control call failed because the daemon's bus name is gone, not

@@ -4,6 +4,7 @@
 //! means and how to print it.
 
 use crate::history::HistoryEntry;
+use crate::settings::{SettingSource, SettingsReport};
 use serde_json::json;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,11 +124,145 @@ pub fn parse_panel_args(args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn parse_settings_args(args: &[&str]) -> Result<(), String> {
-    if let Some(extra) = args.first() {
-        return Err(format!("settings does not take arguments ('{extra}')"));
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsAction {
+    /// Print the report.
+    Show,
+    /// Override one field.
+    Set(String, String),
+    /// Remove one field's override.
+    Reset(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsArgs {
+    pub action: SettingsAction,
+    pub json: bool,
+}
+
+/// `settings` prints the report; `settings set FIELD VALUE` and
+/// `settings reset FIELD` change one field. `--json` belongs to the report.
+/// The value is checked here, so a typo exits before it reaches the bus;
+/// the field name is the daemon's to judge, since it knows the list.
+pub fn parse_settings_args(args: &[&str]) -> Result<SettingsArgs, String> {
+    let usage = "use settings [--json], settings set FIELD VALUE, or settings reset FIELD";
+    match args.first().copied() {
+        None | Some("--json") => {
+            if let Some(extra) = args.get(1) {
+                return Err(format!("unknown settings argument '{extra}' ({usage})"));
+            }
+            Ok(SettingsArgs {
+                action: SettingsAction::Show,
+                json: args.first() == Some(&"--json"),
+            })
+        }
+        Some("set") => {
+            let Some([field, value]) = args.get(1..3) else {
+                return Err(format!("settings set needs a field and a value ({usage})"));
+            };
+            if let Some(extra) = args.get(3) {
+                return Err(format!(
+                    "settings set takes one field and one value ('{extra}')"
+                ));
+            }
+            settings_patch(field, value)?;
+            Ok(SettingsArgs {
+                action: SettingsAction::Set((*field).into(), (*value).into()),
+                json: false,
+            })
+        }
+        Some("reset") => {
+            let Some([field]) = args.get(1..2) else {
+                return Err(format!("settings reset needs a field ({usage})"));
+            };
+            if let Some(extra) = args.get(2) {
+                return Err(format!("settings reset takes one field ('{extra}')"));
+            }
+            Ok(SettingsArgs {
+                action: SettingsAction::Reset((*field).into()),
+                json: false,
+            })
+        }
+        Some(other) => Err(format!("unknown settings argument '{other}' ({usage})")),
     }
-    Ok(())
+}
+
+/// The one-field patch `settings set` sends: the value as a boolean or a
+/// whole number, the two shapes the daemon's fields take.
+pub fn settings_patch(field: &str, value: &str) -> Result<String, String> {
+    let value = match value {
+        "true" => serde_json::Value::Bool(true),
+        "false" => serde_json::Value::Bool(false),
+        other => {
+            let number = other.parse::<i64>().map_err(|_| {
+                format!("settings set takes true, false, or a whole number ('{other}')")
+            })?;
+            number.into()
+        }
+    };
+    Ok(one_field(field, value).to_string())
+}
+
+/// The `null` patch that removes one field's override.
+pub fn settings_reset_patch(field: &str) -> String {
+    one_field(field, serde_json::Value::Null).to_string()
+}
+
+fn one_field(field: &str, value: serde_json::Value) -> serde_json::Value {
+    let mut patch = serde_json::Map::new();
+    patch.insert(field.to_owned(), value);
+    serde_json::Value::Object(patch)
+}
+
+/// One line per field: name, effective value, and where it comes from.
+/// `--json` is the report `Settings` returns, verbatim. The margin reads
+/// `auto` while it follows the gaps.
+pub fn format_settings(report: &SettingsReport, json: bool) -> String {
+    if json {
+        return serde_json::to_string(report).unwrap_or_else(|_| "{}".to_string());
+    }
+    let line = |name: &str, value: String, source: SettingSource| {
+        let source = match source {
+            SettingSource::Default => "default",
+            SettingSource::Config => "config",
+            SettingSource::Override => "override",
+        };
+        format!("{name:<20}{value:<7}{source}")
+    };
+    let margin = report
+        .margin
+        .value
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "auto".to_string());
+    [
+        line(
+            "timeout_low_ms",
+            report.timeout_low_ms.value.to_string(),
+            report.timeout_low_ms.source,
+        ),
+        line(
+            "timeout_normal_ms",
+            report.timeout_normal_ms.value.to_string(),
+            report.timeout_normal_ms.source,
+        ),
+        line(
+            "history_max",
+            report.history_max.value.to_string(),
+            report.history_max.source,
+        ),
+        line(
+            "history_persist",
+            report.history_persist.value.to_string(),
+            report.history_persist.source,
+        ),
+        line(
+            "motion",
+            report.motion.value.to_string(),
+            report.motion.source,
+        ),
+        line("margin", margin, report.margin.source),
+    ]
+    .join("\n")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,8 +438,108 @@ mod tests {
         assert!(parse_invoke_args(&["--all"]).is_err());
         assert!(parse_panel_args(&[]).is_ok());
         assert!(parse_panel_args(&["--rules"]).is_err());
-        assert!(parse_settings_args(&[]).is_ok());
-        assert!(parse_settings_args(&["--json"]).is_err());
+    }
+
+    #[test]
+    fn settings_command_is_show_set_or_reset() {
+        let show = SettingsArgs {
+            action: SettingsAction::Show,
+            json: false,
+        };
+        assert_eq!(parse_settings_args(&[]).unwrap(), show);
+        assert_eq!(
+            parse_settings_args(&["--json"]).unwrap(),
+            SettingsArgs {
+                action: SettingsAction::Show,
+                json: true
+            }
+        );
+        assert_eq!(
+            parse_settings_args(&["set", "timeout_normal_ms", "9000"])
+                .unwrap()
+                .action,
+            SettingsAction::Set("timeout_normal_ms".into(), "9000".into())
+        );
+        assert_eq!(
+            parse_settings_args(&["reset", "margin"]).unwrap().action,
+            SettingsAction::Reset("margin".into())
+        );
+        // A value the daemon could not take is refused before the bus.
+        assert!(parse_settings_args(&["set", "motion", "sometimes"]).is_err());
+        assert!(parse_settings_args(&["set", "motion"]).is_err());
+        assert!(parse_settings_args(&["set", "motion", "true", "extra"]).is_err());
+        assert!(parse_settings_args(&["reset"]).is_err());
+        assert!(parse_settings_args(&["reset", "margin", "extra"]).is_err());
+        assert!(parse_settings_args(&["--json", "--json"]).is_err());
+        assert!(parse_settings_args(&["clear"]).is_err());
+    }
+
+    #[test]
+    fn settings_patches_carry_one_typed_field() {
+        use crate::settings::Patch;
+
+        assert_eq!(
+            settings_patch("motion", "false").unwrap(),
+            r#"{"motion":false}"#
+        );
+        assert_eq!(
+            settings_patch("timeout_normal_ms", "9000").unwrap(),
+            r#"{"timeout_normal_ms":9000}"#
+        );
+        assert_eq!(settings_reset_patch("margin"), r#"{"margin":null}"#);
+        assert!(settings_patch("history_max", "ten").is_err());
+
+        // They read back into the daemon's tri-state patch: a value sets,
+        // null resets, and every other field is left alone.
+        let patch: Patch =
+            serde_json::from_str(&settings_patch("history_persist", "true").unwrap()).unwrap();
+        assert_eq!(
+            patch,
+            Patch {
+                history_persist: Some(Some(true)),
+                ..Patch::default()
+            }
+        );
+        let patch: Patch = serde_json::from_str(&settings_reset_patch("margin")).unwrap();
+        assert_eq!(
+            patch,
+            Patch {
+                margin: Some(None),
+                ..Patch::default()
+            }
+        );
+    }
+
+    #[test]
+    fn settings_text_names_the_value_and_its_source() {
+        use crate::settings::{report, Overlay};
+        use crate::theme::FileConfig;
+
+        let config: FileConfig = toml::from_str("timeout_normal_ms = 6000\n").unwrap();
+        let overlay = Overlay {
+            margin: Some(4),
+            motion: Some(false),
+            ..Overlay::default()
+        };
+        let text = format_settings(&report(&config, &overlay), false);
+        assert_eq!(
+            text,
+            "timeout_low_ms      4000   default\n\
+             timeout_normal_ms   6000   config\n\
+             history_max         100    default\n\
+             history_persist     true   default\n\
+             motion              false  override\n\
+             margin              4      override"
+        );
+
+        // The margin reads auto while it follows the gaps; --json is the
+        // report itself.
+        let auto = format_settings(&report(&config, &Overlay::default()), false);
+        assert!(auto.ends_with("margin              auto   default"));
+        let json = format_settings(&report(&config, &overlay), true);
+        let parsed: SettingsReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.margin.value, Some(4));
+        assert_eq!(parsed.motion.source, SettingSource::Override);
     }
 
     #[test]

@@ -159,8 +159,8 @@ pub struct FieldReport<T> {
 /// The changeable settings, effective values with their sources.
 /// `namespace` is not reported: it cannot change at runtime.
 ///
-/// `Settings` serves this as JSON and the panel's settings page reads it
-/// back, so it round-trips.
+/// `Settings` serves this as JSON and dashboards / the CLI read it back,
+/// so it round-trips.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettingsReport {
     pub timeout_low_ms: FieldReport<u64>,
