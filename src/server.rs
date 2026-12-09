@@ -10,6 +10,7 @@ use crate::model::{
 };
 use crate::rules::{self, AppRule, RuleSet, RuleTimeout};
 use crate::theme::{self, Settings};
+use futures_util::StreamExt;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use zbus::fdo::RequestNameFlags;
 use zbus::object_server::SignalContext;
 use zbus::zvariant::{OwnedValue, Structure, Value};
-use zbus::{interface, ConnectionBuilder};
+use zbus::{interface, Connection, ConnectionBuilder, MatchRule, MessageStream, MessageType};
 
 // `Note` is the event payload. Boxing it would only exist to satisfy the lint.
 #[allow(clippy::large_enum_variant)]
@@ -815,6 +816,28 @@ async fn publish_dnd(controller: &Controller, on: bool, ctxt: &SignalContext<'_>
     }
 }
 
+/// Resolves once this connection has lost `org.freedesktop.Notifications` to
+/// a replacement. The match rule names that one signal, so the first thing
+/// that arrives is it. If the rule cannot be installed the daemon only
+/// loses the cleanup, not the name, and this never resolves.
+async fn name_lost(connection: Connection) {
+    let rule = MatchRule::builder()
+        .msg_type(MessageType::Signal)
+        .sender("org.freedesktop.DBus")
+        .and_then(|rule| rule.path("/org/freedesktop/DBus"))
+        .and_then(|rule| rule.interface("org.freedesktop.DBus"))
+        .and_then(|rule| rule.member("NameLost"))
+        .and_then(|rule| rule.arg(0, "org.freedesktop.Notifications"))
+        .map(|rule| rule.build());
+    let Ok(rule) = rule else {
+        return std::future::pending().await;
+    };
+    let Ok(mut lost) = MessageStream::for_match_rule(rule, &connection, None).await else {
+        return std::future::pending().await;
+    };
+    let _ = lost.next().await;
+}
+
 pub async fn serve(
     config: crate::theme::FileConfig,
     rules: RuleSet,
@@ -880,6 +903,18 @@ pub async fn serve(
         }
         Err(error) => return Err(error.to_string()),
     }
+
+    // The name was requested with AllowReplacement, so `--replace` hands it
+    // to a newer daemon. Nothing else would ever tell this process: it would
+    // run on nameless for the rest of the session, and every upgrade would
+    // leave a copy behind. Exit cleanly when the name is lost — code 0, so a
+    // unit with Restart=on-failure stays down.
+    let replaced = connection.clone();
+    tokio::spawn(async move {
+        name_lost(replaced).await;
+        eprintln!("den-den-mushi: another daemon took org.freedesktop.Notifications; exiting");
+        std::process::exit(0);
+    });
 
     let context = SignalContext::new(&connection, "/org/freedesktop/Notifications")
         .map_err(|error| error.to_string())?;
@@ -2278,6 +2313,69 @@ mod tests {
             .build()
             .expect("tokio");
         runtime.block_on(exercise_control_api());
+        drop(bus);
+    }
+
+    /// `--replace` takes the name from the running daemon, which asked for
+    /// AllowReplacement. The replaced copy has to notice, so it can exit;
+    /// before the watch it ran on nameless until logout.
+    #[test]
+    fn a_replaced_daemon_notices_it_lost_the_name() {
+        let _state = StateDir::lock();
+        let bus = PrivateBus::start();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio");
+        runtime.block_on(async {
+            let owner = zbus::Connection::session().await.expect("session bus");
+            let own = RequestNameFlags::AllowReplacement | RequestNameFlags::DoNotQueue;
+            owner
+                .request_name_with_flags("org.freedesktop.Notifications", own)
+                .await
+                .expect("own the name");
+            let lost = name_lost(owner.clone());
+            tokio::pin!(lost);
+
+            // Poll the watch so its match rule is on the bus before anything
+            // can replace the name under it.
+            tokio::select! {
+                _ = &mut lost => panic!("the watch fired on its own"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            }
+
+            // An unrelated signal on the same bus is not a NameLost, and
+            // owning the name quietly is not losing it.
+            zbus::Connection::session()
+                .await
+                .expect("session bus")
+                .emit_signal(
+                    None::<&str>,
+                    "/com/skyguy/DenDenMushi",
+                    "com.skyguy.DenDenMushi",
+                    "Unrelated",
+                    &(),
+                )
+                .await
+                .expect("unrelated signal");
+            tokio::select! {
+                _ = &mut lost => panic!("an unrelated signal read as losing the name"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(200)) => {}
+            }
+
+            // What `den-den-mushi --replace` does: take the name over.
+            let replacement = zbus::Connection::session().await.expect("session bus");
+            replacement
+                .request_name_with_flags(
+                    "org.freedesktop.Notifications",
+                    own | RequestNameFlags::ReplaceExisting,
+                )
+                .await
+                .expect("take the name");
+            tokio::time::timeout(std::time::Duration::from_secs(5), &mut lost)
+                .await
+                .expect("the replaced copy never noticed");
+        });
         drop(bus);
     }
 

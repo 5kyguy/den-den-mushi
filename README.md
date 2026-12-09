@@ -111,7 +111,8 @@ den-den-mushi
 
 The process takes `org.freedesktop.Notifications` on the session bus. The
 r2-d2 shell's Quickshell notification server claims that same name. Run one
-of them. `den-den-mushi --replace` asks to replace the current owner.
+of them. `den-den-mushi --replace` asks to replace the current owner, and
+the replaced daemon then exits, so an upgrade leaves no second copy behind.
 
 ```bash
 notify-send -a Spotify "Now playing" "Jet Plane — local file"
@@ -533,7 +534,9 @@ private session bus the control API is exercised on: `Settings` before
 and after, a `SetSettings` patch with a value and a `null` reset, the
 `SettingsChanged` signal, and rejected patches. The CLI parser for
 `settings` / `settings set` / `settings reset` and the human-readable
-report formatter are unit-tested too.
+report formatter are unit-tested too. The watch that ends a replaced daemon
+is exercised on the same private bus: it stays quiet through an unrelated
+signal and resolves the moment a `--replace` connection takes the name.
 
 The installer itself then ran end to end against the real v0.1.1 release,
 with every `DDM_*` directory under a scratch path and no session bus

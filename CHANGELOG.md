@@ -28,6 +28,13 @@ see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
   `settings reset FIELD` write through `SetSettings`; `--json` prints
   the report verbatim.
 
+### Fixed
+
+- A daemon that `--replace` takes the bus name from now exits. It used to
+  keep running without the name for the rest of the session, so every
+  upgrade left a second copy behind — with any cards it had on screen
+  stuck in place.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added
