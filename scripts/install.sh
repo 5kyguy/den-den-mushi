@@ -172,7 +172,7 @@ install_release() {
     echo "Restarted ${UNIT}."
   fi
 
-  if ! echo ":${PATH}:" | grep -q ":${BIN_DIR}:"; then
+  if ! grep -qF -- ":${BIN_DIR}:" <<<":${PATH}:"; then
     echo
     echo "Add ${BIN_DIR} to your PATH, for example:"
     echo "  export PATH=\"${BIN_DIR}:\$PATH\""
