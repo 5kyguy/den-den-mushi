@@ -70,12 +70,10 @@ registration reopens; until then the PKGBUILD ships in the repo and as a
 release asset.
 
 Releases are tagged `vX.Y.Z`, the version from `Cargo.toml`, and carry a
-prebuilt binary tarball (the binary, `contrib/`, the snail SVG under
-`packaging/`, README, and LICENSE), the `PKGBUILD`, and `SHA256SUMS` on
-GitHub. Cutting one: bump the version in `Cargo.toml`, add the matching
-`CHANGELOG.md` section, then tag and push — CI
-(`.github/workflows/release.yml`) builds and publishes the release from the
-changelog:
+prebuilt binary tarball, the `PKGBUILD`, and `SHA256SUMS` on GitHub. Cutting
+one: bump the version in `Cargo.toml`, add the matching `CHANGELOG.md`
+section, then tag and push — CI (`.github/workflows/release.yml`) builds and
+publishes the release from the changelog:
 
 ```bash
 git tag vX.Y.Z && git push origin main vX.Y.Z

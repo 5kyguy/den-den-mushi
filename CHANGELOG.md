@@ -16,8 +16,10 @@ see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
   the `ShowSettings` control-API member. Runtime settings stay on the
   bus (`Settings` / `SetSettings`); the GUI for them lives in the r2-d2
   quickshell panel instead.
-- The Settings menu entry (`packaging/den-den-mushi.desktop`). Install
-  and uninstall drop any leftover entry and icon from v0.2.0.
+- The Settings menu entry (`packaging/den-den-mushi.desktop`) and the snail
+  icon that went with it (`packaging/den-den-mushi.svg`). Release tarballs
+  carry no `packaging/` directory any more. Install and uninstall drop any
+  leftover entry and icon from v0.2.0.
 
 ### Changed
 
