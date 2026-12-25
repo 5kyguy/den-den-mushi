@@ -328,7 +328,8 @@ pub fn format_history(entries: &[HistoryEntry], json: bool, limit: Option<usize>
     let end = limit.unwrap_or(entries.len()).min(entries.len());
     let shown = &entries[..end];
     if json {
-        return serde_json::to_string(shown).unwrap_or_else(|_| "[]".to_string());
+        let json = serde_json::to_string(shown).unwrap_or_else(|_| "[]".to_string());
+        return escape_controls(&json);
     }
     let mut lines = Vec::new();
     for entry in shown {
@@ -336,16 +337,106 @@ pub fn format_history(entries: &[HistoryEntry], json: bool, limit: Option<usize>
         lines.push(format!(
             "{id}  {app}  {urgency}{dismissed}  {time}  {summary}",
             id = entry.id,
-            app = entry.app_name,
-            urgency = entry.urgency,
+            app = terminal_safe(&entry.app_name, false),
+            urgency = terminal_safe(&entry.urgency, false),
             time = entry.timestamp,
-            summary = entry.summary,
+            summary = terminal_safe(&entry.summary, false),
         ));
         if !entry.body.is_empty() {
-            lines.push(format!("    {}", entry.body));
+            // Every body line stays indented under its notification.
+            let body = terminal_safe(&entry.body, true).replace('\n', "\n    ");
+            lines.push(format!("    {body}"));
         }
     }
     lines.join("\n")
+}
+
+/// Bidi marks, embeddings, overrides, and isolates. On a terminal they
+/// can reorder the rest of the line.
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// serde_json escapes C0 controls but writes DEL, C1, and bidi controls
+/// as-is, and 8-bit CSI (U+009B) is live in some terminals. Escaping them
+/// keeps the decoded JSON equal and the output free of controls. They can
+/// only occur inside strings, so the `\u` escape is always valid there.
+fn escape_controls(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if ('\u{7f}'..='\u{9f}').contains(&c) || is_bidi_control(c) {
+            out.push_str(&format!("\\u{:04x}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Text a notification sent, made safe to print to a terminal.
+///
+/// Any peer on the session bus can send a notification, so its text must
+/// not reach the terminal as escape sequences: no title changes, cursor
+/// moves, hyperlinks, or clipboard writes. ANSI/VT sequences (CSI, OSC,
+/// DCS, SOS, PM, APC, in their 7-bit and 8-bit forms) are removed whole,
+/// other C0 and C1 controls and DEL are dropped, and bidi marks,
+/// overrides, and isolates that could reorder the line are dropped. Tabs stay. Newlines stay when
+/// `keep_newlines` is set and become spaces otherwise.
+pub fn terminal_safe(text: &str, keep_newlines: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\t' => out.push('\t'),
+            '\n' if keep_newlines => out.push('\n'),
+            '\n' => out.push(' '),
+            '\u{1b}' => match chars.next() {
+                Some('[') => skip_csi(&mut chars),
+                Some(']' | 'P' | 'X' | '^' | '_') => skip_string(&mut chars),
+                // Two-byte escapes (ESC 7, ESC c, ...) and a lone ESC.
+                _ => {}
+            },
+            '\u{9b}' => skip_csi(&mut chars),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars),
+            c if c.is_control() => {}
+            c if is_bidi_control(c) => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Past a CSI sequence: parameter and intermediate bytes, then one final byte.
+fn skip_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for c in chars.by_ref() {
+        if ('\u{40}'..='\u{7e}').contains(&c) {
+            return;
+        }
+        if !('\u{20}'..='\u{3f}').contains(&c) {
+            // Not a well-formed sequence. The offending character is
+            // dropped with it, which is the safe side.
+            return;
+        }
+    }
+}
+
+/// Past an OSC/DCS/SOS/PM/APC string: up to BEL, ST (`ESC \`), or 8-bit ST.
+fn skip_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{7}' | '\u{9c}' => return,
+            '\u{1b}' => {
+                if chars.peek() == Some(&'\\') {
+                    chars.next();
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -625,5 +716,91 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id, 2);
         assert_eq!(format_history(&entries, true, Some(0)), "[]");
+    }
+
+    fn has_controls(text: &str) -> bool {
+        text.chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+    }
+
+    #[test]
+    fn terminal_escapes_are_stripped_whole() {
+        // Title change (OSC 0, BEL and ST ends), colors, cursor moves,
+        // an OSC 8 hyperlink, clipboard write, DCS, and 8-bit CSI.
+        let hostile = "\u{1b}]0;pwned\u{7}A\u{1b}[31mB\u{1b}[0m\u{1b}[2J\u{1b}[HC\u{1b}]8;;https://evil\u{1b}\\link\u{1b}]8;;\u{1b}\\\u{1b}]52;c;Zm9v\u{7}D\u{1b}Pq#0\u{1b}\\E\u{9b}1mF\u{9d}2;t\u{9c}G";
+        assert_eq!(terminal_safe(hostile, false), "ABClinkDEFG");
+    }
+
+    #[test]
+    fn terminal_text_keeps_tabs_and_chosen_newlines() {
+        assert_eq!(terminal_safe("a\tb\r\nc\u{7f}\u{0}d", true), "a\tb\ncd");
+        assert_eq!(terminal_safe("a\nb", false), "a b");
+        assert_eq!(terminal_safe("ok \u{202e}txt.exe", false), "ok txt.exe");
+        assert_eq!(
+            terminal_safe("a\u{200e}b\u{200f}c\u{061c}d\u{2067}e\u{2069}", false),
+            "abcde"
+        );
+        assert_eq!(terminal_safe("héllo 🔔", false), "héllo 🔔");
+        assert_eq!(terminal_safe("trailing \u{1b}", false), "trailing ");
+        assert_eq!(terminal_safe("\u{1b}[12;", false), "");
+    }
+
+    #[test]
+    fn history_text_never_carries_control_characters() {
+        use crate::history::{HistoryEntry, HistoryIcon, HistoryIconKind};
+
+        let entries = vec![HistoryEntry {
+            id: 7,
+            app_name: "\u{1b}]0;title\u{7}App".into(),
+            icon: HistoryIcon {
+                kind: HistoryIconKind::Glyph,
+                value: String::new(),
+            },
+            summary: "Sum\u{1b}[2Jmary\nsecond".into(),
+            body: "line one\n\u{1b}[31mline two\u{9b}0m".into(),
+            urgency: "normal\u{7}".into(),
+            timestamp: 1,
+            actions: Vec::new(),
+            dismissed: false,
+        }];
+        let text = format_history(&entries, false, None);
+        assert!(!has_controls(&text), "{text:?}");
+        assert_eq!(
+            text,
+            "7  App  normal  1  Summary second\n    line one\n    line two"
+        );
+        let json = format_history(&entries, true, None);
+        assert!(!has_controls(&json), "{json:?}");
+        let parsed: Vec<HistoryEntry> = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, entries);
+    }
+
+    #[test]
+    fn history_json_escapes_bidi_controls_and_round_trips() {
+        use crate::history::{HistoryEntry, HistoryIcon, HistoryIconKind};
+
+        let entries = vec![HistoryEntry {
+            id: 8,
+            app_name: "App\u{200f}".into(),
+            icon: HistoryIcon {
+                kind: HistoryIconKind::Glyph,
+                value: String::new(),
+            },
+            summary: "invoice\u{202e}fdp.exe".into(),
+            body: "\u{2066}a\u{2069}\u{200e}\u{061c}".into(),
+            urgency: "normal".into(),
+            timestamp: 1,
+            actions: Vec::new(),
+            dismissed: false,
+        }];
+        let json = format_history(&entries, true, None);
+        assert!(!json.chars().any(is_bidi_control), "{json:?}");
+        assert!(json.contains("\\u202e"));
+        assert!(json.contains("\\u061c"));
+        let parsed: Vec<HistoryEntry> = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, entries);
+        let text = format_history(&entries, false, None);
+        assert!(!text.chars().any(is_bidi_control), "{text:?}");
+        assert_eq!(text, "8  App  normal  1  invoicefdp.exe\n    a");
     }
 }

@@ -11,11 +11,9 @@
 
 use crate::model::{allows_popup, Urgency};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const TIMEOUT_5S_MS: u64 = 5_000;
 pub const TIMEOUT_10S_MS: u64 = 10_000;
@@ -248,72 +246,13 @@ pub fn store_rules(path: &Path, rules: &[AppRule]) -> Result<(), String> {
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    write_private(path, text.as_bytes()).map_err(|error| error.to_string())
-}
-
-/// Readers see the previous file or the new file. A crash during the write
-/// leaves the previous file in place.
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    prepare_parent(path)?;
-    let tmp = temp_path(path);
-    if let Err(error) = write_temp(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(error);
-    }
-    fs::rename(&tmp, path)?;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
-}
-
-fn write_temp(tmp: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-fn prepare_parent(path: &Path) -> io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    fs::create_dir_all(parent)?;
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-fn temp_path(path: &Path) -> std::path::PathBuf {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("rules.toml");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let tmp_name = format!(".{name}.{}.{nanos}.tmp", std::process::id());
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => std::path::PathBuf::from(tmp_name),
-    }
+    crate::fsutil::write_private(path, text.as_bytes()).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn rule(app: &str, muted: bool, timeout: RuleTimeout, bypass_dnd: bool) -> AppRule {

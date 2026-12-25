@@ -2,6 +2,7 @@
 
 mod cli;
 mod exec;
+mod fsutil;
 mod gaps;
 mod history;
 mod model;
@@ -197,7 +198,11 @@ fn run_daemon(replace: bool) {
     }
     let _pid = PidFile::write();
     let config = theme::FileConfig::load();
-    let rules = rules::RuleSet::new(rules::load_rules(&config.rules, &theme::rules_path()));
+    let rules = rules::RuleSet::new(
+        theme::rules_path()
+            .map(|path| rules::load_rules(&config.rules, &path))
+            .unwrap_or_else(|| config.rules.clone()),
+    );
     let dnd = Arc::new(AtomicBool::new(theme::read_dnd()));
     let (ui_tx, ui_rx) = std::sync::mpsc::channel();
     let ui_tx_panel = ui_tx.clone();
@@ -208,16 +213,16 @@ fn run_daemon(replace: bool) {
         .expect("tokio");
     // The bus side builds the one live settings copy (overlay >
     // config.toml > default) and hands it back for the overlay.
-    let settings = match runtime.block_on(server::serve(
+    let (settings, history) = match runtime.block_on(server::serve(
         config,
         rules,
-        theme::rules_path(),
+        theme::rules_path().unwrap_or_default(),
         Arc::clone(&dnd),
         ui_tx,
         cmd_rx,
         replace,
     )) {
-        Ok(settings) => settings,
+        Ok(served) => served,
         Err(error) => {
             eprintln!("den-den-mushi: {error}");
             std::process::exit(1);
@@ -231,6 +236,8 @@ fn run_daemon(replace: bool) {
         runtime.handle().clone(),
         ui_tx_panel,
     );
+    // SIGTERM and SIGINT quit the GTK loop and land here.
+    history.flush();
 }
 
 fn dnd(args: DndArgs) -> Result<(), String> {
@@ -266,7 +273,15 @@ async fn dnd_async(args: DndArgs) -> Result<(), String> {
         Err(error) if args.watch => {
             return Err(format!("den-den-mushi is not running ({error})"));
         }
-        Err(_) => return dnd_offline(args),
+        // Only a bus with no daemon on it falls back to the file. Any other
+        // failure is reported: printing the file's state, or toggling it,
+        // would claim a change the running daemon never saw.
+        Err(error) if daemon_absent(&error) => return dnd_offline(args),
+        Err(error) => {
+            return Err(format!(
+                "could not read do-not-disturb from den-den-mushi ({error})"
+            ));
+        }
     };
     let shown = if let Some(next) = next_dnd(current, args.action) {
         proxy
@@ -304,6 +319,22 @@ async fn dnd_async(args: DndArgs) -> Result<(), String> {
                 }
             }
         }
+    }
+}
+
+/// The bus says nothing owns the name, so no daemon is running.
+fn daemon_absent(error: &zbus::Error) -> bool {
+    const ABSENT: [&str; 2] = [
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+    ];
+    match error {
+        zbus::Error::MethodError(name, _, _) => ABSENT.contains(&name.as_str()),
+        zbus::Error::FDO(error) => matches!(
+            **error,
+            zbus::fdo::Error::ServiceUnknown(_) | zbus::fdo::Error::NameHasNoOwner(_)
+        ),
+        _ => false,
     }
 }
 
@@ -493,5 +524,26 @@ impl Drop for PidFile {
         if let Some(path) = &self.0 {
             let _ = fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_missing_daemon_falls_back_to_the_dnd_file() {
+        let unknown = zbus::Error::FDO(Box::new(zbus::fdo::Error::ServiceUnknown(
+            "no owner".into(),
+        )));
+        assert!(daemon_absent(&unknown));
+        let no_owner = zbus::Error::FDO(Box::new(zbus::fdo::Error::NameHasNoOwner(
+            "no owner".into(),
+        )));
+        assert!(daemon_absent(&no_owner));
+        let denied = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied("policy".into())));
+        assert!(!daemon_absent(&denied));
+        assert!(!daemon_absent(&zbus::Error::InvalidReply));
+        assert!(!daemon_absent(&zbus::Error::Failure("timeout".into())));
     }
 }
