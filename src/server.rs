@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use zbus::fdo::RequestNameFlags;
 use zbus::object_server::SignalContext;
-use zbus::zvariant::{OwnedValue, Structure, Value};
+use zbus::zvariant::{OwnedValue, Value};
 use zbus::{interface, Connection, ConnectionBuilder, MatchRule, MessageStream, MessageType};
 
 /// The freedesktop notification server name and object.
@@ -119,11 +119,10 @@ struct Controller {
     shared: Arc<Shared>,
 }
 
-#[interface(name = "org.freedesktop.Notifications")]
 impl NotificationService {
     // Freedesktop `Notify` has this many arguments; the signature is fixed.
     #[allow(clippy::too_many_arguments)]
-    fn notify(
+    fn deliver(
         &self,
         app_name: &str,
         replaces_id: u32,
@@ -131,9 +130,13 @@ impl NotificationService {
         summary: &str,
         body: &str,
         actions: Vec<String>,
-        hints: HashMap<String, OwnedValue>,
+        hints: Hints,
         expire_timeout: i32,
     ) -> u32 {
+        let Hints {
+            values: hints,
+            image,
+        } = hints;
         let app_name = clamp(app_name, 256);
         let summary = clamp(summary, 4_000);
         let body = clamp(body, 8_000);
@@ -209,7 +212,7 @@ impl NotificationService {
             app_name: stored_app.clone(),
             summary,
             body,
-            icon: icon_from_hints(app_icon, &hints),
+            icon: icon_from_hints(app_icon, image, &hints),
             glyph_fallback: glyph_for(&app_name, "", battery, urgency, glyph_hint.as_deref()),
             actions: action_pairs,
             has_default,
@@ -250,6 +253,66 @@ impl NotificationService {
         }
         let _ = self.shared.ui_tx.send(UiEvent::Upsert(for_display(note)));
         id
+    }
+
+    /// `Notify` with hints as a plain map, for tests. `image-data` in the
+    /// map is not read: that path is covered through [`Hints`] itself.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn notify(
+        &self,
+        app_name: &str,
+        replaces_id: u32,
+        app_icon: &str,
+        summary: &str,
+        body: &str,
+        actions: Vec<String>,
+        hints: HashMap<String, OwnedValue>,
+        expire_timeout: i32,
+    ) -> u32 {
+        let hints = Hints {
+            values: hints,
+            image: None,
+        };
+        self.deliver(
+            app_name,
+            replaces_id,
+            app_icon,
+            summary,
+            body,
+            actions,
+            hints,
+            expire_timeout,
+        )
+    }
+}
+
+#[interface(name = "org.freedesktop.Notifications")]
+impl NotificationService {
+    // Freedesktop `Notify` has this many arguments; the signature is fixed.
+    #[allow(clippy::too_many_arguments)]
+    #[zbus(name = "Notify")]
+    fn notify_bus(
+        &self,
+        app_name: &str,
+        replaces_id: u32,
+        app_icon: &str,
+        summary: &str,
+        body: &str,
+        actions: Vec<String>,
+        hints: Hints,
+        expire_timeout: i32,
+    ) -> u32 {
+        self.deliver(
+            app_name,
+            replaces_id,
+            app_icon,
+            summary,
+            body,
+            actions,
+            hints,
+            expire_timeout,
+        )
     }
 
     fn close_notification(&self, id: u32) {
@@ -1076,7 +1139,7 @@ const MAX_ICON_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// pixels are allocated.
 const MAX_ICON_DIMENSION: i32 = 4096;
 /// Longest side of the decoded copy handed to the card.
-const ICON_DECODE_PX: i32 = 128;
+const ICON_DECODE_PX: i32 = crate::model::ICON_MAX_PX;
 
 /// Whether `path` can be an icon: a regular file, after symlinks, of
 /// bounded size. `stat` does not open the file, so a FIFO or device
@@ -1130,12 +1193,7 @@ fn icon_decode_size(width: i32, height: i32, max: i32) -> Option<(i32, i32)> {
     if width <= 0 || height <= 0 || width > MAX_ICON_DIMENSION || height > MAX_ICON_DIMENSION {
         return None;
     }
-    let longest = width.max(height);
-    if longest <= max {
-        return Some((width, height));
-    }
-    let scale = |side: i32| ((i64::from(side) * i64::from(max)) / i64::from(longest)).max(1) as i32;
-    Some((scale(width), scale(height)))
+    Some(crate::model::fit_within(width, height, max))
 }
 
 fn decode_icon(bytes: &[u8]) -> Option<IconSource> {
@@ -1271,12 +1329,12 @@ fn hint_urgency(hints: &HashMap<String, OwnedValue>) -> Urgency {
     Urgency::Normal
 }
 
-fn icon_from_hints(app_icon: &str, hints: &HashMap<String, OwnedValue>) -> IconSource {
-    if let Some(image) = hints
-        .get("image-data")
-        .or_else(|| hints.get("image_data"))
-        .and_then(decode_hint_image)
-    {
+fn icon_from_hints(
+    app_icon: &str,
+    image: Option<IconSource>,
+    hints: &HashMap<String, OwnedValue>,
+) -> IconSource {
+    if let Some(image) = image {
         return image;
     }
     if let Some(path) =
@@ -1293,26 +1351,135 @@ fn icon_from_hints(app_icon: &str, hints: &HashMap<String, OwnedValue>) -> IconS
     IconSource::Glyph(String::new())
 }
 
-fn decode_hint_image(value: &OwnedValue) -> Option<IconSource> {
-    let structure = <&Structure>::try_from(value).ok()?;
-    let fields = structure.fields();
-    if fields.len() < 7 {
-        return None;
-    }
-    let width: i32 = field_i32(&fields[0])?;
-    let height: i32 = field_i32(&fields[1])?;
-    let stride: i32 = field_i32(&fields[2])?;
-    let has_alpha: bool = bool::try_from(&fields[3]).ok()?;
-    let bits: i32 = field_i32(&fields[4])?;
-    let channels: i32 = field_i32(&fields[5])?;
-    let data = Vec::<u8>::try_from(fields[6].try_clone().ok()?).ok()?;
-    decode_image_data(width, height, stride, has_alpha, bits, channels, &data)
+/// Signature of an `image-data` hint.
+const IMAGE_DATA_SIGNATURE: &str = "(iiibiiay)";
+
+/// `Notify` hints, decoded straight off the bus.
+///
+/// Decoding `a{sv}` into `HashMap<String, OwnedValue>` turns an `ay`
+/// inside a variant into one boxed `Value` per byte, and the old
+/// `image-data` path then cloned that array again before copying it into a
+/// `Vec<u8>`: a 2048x2048 image cost gigabytes and seconds before any size
+/// check ran. Here `image-data` pixels are borrowed from the message,
+/// checked against the caps, and sampled down to a small icon, and only
+/// hints of basic types are kept. Other container hints are skipped.
+pub struct Hints {
+    values: HashMap<String, OwnedValue>,
+    /// Decoded `image-data` (or the older `image_data`) icon, if valid.
+    image: Option<IconSource>,
 }
 
-fn field_i32(value: &Value<'_>) -> Option<i32> {
-    i32::try_from(value)
-        .ok()
-        .or_else(|| u32::try_from(value).ok().map(|number| number as i32))
+impl zbus::zvariant::Type for Hints {
+    fn signature() -> zbus::zvariant::Signature<'static> {
+        zbus::zvariant::Signature::from_static_str_unchecked("a{sv}")
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Hints {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(HintsVisitor)
+    }
+}
+
+struct HintsVisitor;
+
+impl<'de> serde::de::Visitor<'de> for HintsVisitor {
+    type Value = Hints;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("notification hints (a{sv})")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Hints, A::Error> {
+        let mut values = HashMap::new();
+        let mut image = None;
+        let mut legacy_image = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match map.next_value::<HintValue>()? {
+                HintValue::Basic(value) => {
+                    values.insert(key, value);
+                }
+                HintValue::Image(decoded) => match key.as_str() {
+                    "image-data" => image = decoded,
+                    "image_data" => legacy_image = decoded,
+                    _ => {}
+                },
+                HintValue::Skipped => {}
+            }
+        }
+        Ok(Hints {
+            values,
+            image: image.or(legacy_image),
+        })
+    }
+}
+
+/// One hint value: a basic type kept as a `Value`, a decoded image, or
+/// something this daemon never reads.
+enum HintValue {
+    Basic(OwnedValue),
+    Image(Option<IconSource>),
+    Skipped,
+}
+
+impl<'de> serde::Deserialize<'de> for HintValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // A variant arrives as a sequence: its signature, then its value.
+        deserializer.deserialize_any(HintValueVisitor)
+    }
+}
+
+struct HintValueVisitor;
+
+/// `image-data` fields, with the pixels borrowed from the message.
+type RawImage<'a> = (i32, i32, i32, bool, i32, i32, &'a [u8]);
+
+impl<'de> serde::de::Visitor<'de> for HintValueVisitor {
+    type Value = HintValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a variant hint value")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<HintValue, A::Error> {
+        fn basic<'de, T, A>(seq: &mut A) -> Result<HintValue, A::Error>
+        where
+            T: serde::Deserialize<'de> + Into<Value<'static>>,
+            A: serde::de::SeqAccess<'de>,
+        {
+            Ok(seq
+                .next_element::<T>()?
+                .and_then(|value| OwnedValue::try_from(value.into()).ok())
+                .map_or(HintValue::Skipped, HintValue::Basic))
+        }
+        let signature = seq
+            .next_element::<zbus::zvariant::Signature<'_>>()?
+            .ok_or_else(|| serde::de::Error::custom("hint variant without a signature"))?;
+        match signature.as_str() {
+            "b" => basic::<bool, A>(&mut seq),
+            "y" => basic::<u8, A>(&mut seq),
+            "n" => basic::<i16, A>(&mut seq),
+            "q" => basic::<u16, A>(&mut seq),
+            "i" => basic::<i32, A>(&mut seq),
+            "u" => basic::<u32, A>(&mut seq),
+            "x" => basic::<i64, A>(&mut seq),
+            "t" => basic::<u64, A>(&mut seq),
+            "d" => basic::<f64, A>(&mut seq),
+            "s" => basic::<String, A>(&mut seq),
+            IMAGE_DATA_SIGNATURE => {
+                let image = seq.next_element::<RawImage<'de>>()?.and_then(
+                    |(width, height, rowstride, has_alpha, bits, channels, data)| {
+                        decode_image_data(width, height, rowstride, has_alpha, bits, channels, data)
+                    },
+                );
+                Ok(HintValue::Image(image))
+            }
+            _ => {
+                seq.next_element::<serde::de::IgnoredAny>()?;
+                Ok(HintValue::Skipped)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3458,11 +3625,11 @@ mod tests {
             OwnedValue::try_from(Value::from(fifo.to_str().unwrap())).unwrap(),
         );
         assert_eq!(
-            icon_from_hints("", &hints),
+            icon_from_hints("", None, &hints),
             IconSource::Glyph(String::new())
         );
         assert_eq!(
-            icon_from_hints(small.to_str().unwrap(), &HashMap::new()),
+            icon_from_hints(small.to_str().unwrap(), None, &HashMap::new()),
             IconSource::File(small.clone())
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -3512,5 +3679,91 @@ mod tests {
         note.icon = IconSource::File(garbage);
         assert_eq!(for_display(note).icon, IconSource::Glyph(String::new()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wire_hints(entries: Vec<(&str, Value<'_>)>) -> Hints {
+        use zbus::zvariant::serialized::Context;
+        let map: HashMap<&str, Value<'_>> = entries.into_iter().collect();
+        let ctxt = Context::new_dbus(zbus::zvariant::LE, 0);
+        let data = zbus::zvariant::to_bytes(ctxt, &map).expect("encode hints");
+        let (hints, _): (Hints, usize) = data.deserialize().expect("decode hints");
+        hints
+    }
+
+    fn image_value(width: i32, height: i32, has_alpha: bool, channels: i32) -> Value<'static> {
+        let stride = width * channels;
+        let mut bytes = vec![0u8; (stride * height) as usize];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        Value::from(
+            zbus::zvariant::StructureBuilder::new()
+                .add_field(width)
+                .add_field(height)
+                .add_field(stride)
+                .add_field(has_alpha)
+                .add_field(8i32)
+                .add_field(channels)
+                .add_field(bytes)
+                .build(),
+        )
+    }
+
+    #[test]
+    fn wire_hints_keep_basic_values_and_skip_containers() {
+        let hints = wire_hints(vec![
+            ("urgency", Value::from(2u8)),
+            ("category", Value::from("email.arrived")),
+            ("transient", Value::from(true)),
+            ("value", Value::from(42i32)),
+            ("list", Value::from(vec!["a", "b"])),
+        ]);
+        assert_eq!(hint_urgency(&hints.values), Urgency::Critical);
+        assert_eq!(
+            hint_string(&hints.values, "category").as_deref(),
+            Some("email.arrived")
+        );
+        assert!(hint_flag(&hints.values, "transient"));
+        assert!(hints.values.contains_key("value"));
+        assert!(!hints.values.contains_key("list"));
+        assert!(hints.image.is_none());
+    }
+
+    #[test]
+    fn wire_image_data_is_decoded_small_and_never_kept_raw() {
+        let hints = wire_hints(vec![("image-data", image_value(256, 128, true, 4))]);
+        assert!(!hints.values.contains_key("image-data"));
+        match hints.image {
+            Some(IconSource::Rgba {
+                width,
+                height,
+                rgba,
+            }) => {
+                assert_eq!((width, height), (128, 64));
+                assert_eq!(rgba.len(), 128 * 64 * 4);
+            }
+            other => panic!("expected a small icon, got {other:?}"),
+        }
+        let legacy = wire_hints(vec![("image_data", image_value(16, 16, false, 3))]);
+        assert!(matches!(
+            icon_from_hints("spotify", legacy.image, &legacy.values),
+            IconSource::Rgba {
+                width: 16,
+                height: 16,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn wire_image_data_over_the_caps_is_dropped() {
+        let hints = wire_hints(vec![
+            ("image-data", image_value(1024, 1024, true, 4)),
+            ("category", Value::from("im")),
+        ]);
+        assert!(hints.image.is_none());
+        assert!(hints.values.contains_key("category"));
+        let hints = wire_hints(vec![("image-data", image_value(8, 8, true, 5))]);
+        assert!(hints.image.is_none());
     }
 }

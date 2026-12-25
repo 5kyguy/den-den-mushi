@@ -388,7 +388,34 @@ pub fn prepare_body(body: &str) -> String {
         .replace("<br>", "\n")
 }
 
+/// Largest `image-data` side accepted, in pixels.
+pub const MAX_IMAGE_DATA_SIDE: i32 = 512;
+/// Largest `image-data` pixel buffer accepted, padding included. Checked
+/// before anything is decoded or copied.
+pub const MAX_IMAGE_DATA_BYTES: usize = 2 * 1024 * 1024;
+/// Longest side of an icon handed to the card, from `image-data` or a file.
+pub const ICON_MAX_PX: i32 = 128;
+
+/// `width` x `height` scaled to fit `max` on its longest side, aspect
+/// kept. Sizes that already fit are returned as they are. Both sides must
+/// be positive.
+pub fn fit_within(width: i32, height: i32, max: i32) -> (i32, i32) {
+    let longest = width.max(height);
+    if longest <= max {
+        return (width, height);
+    }
+    let scale = |side: i32| ((i64::from(side) * i64::from(max)) / i64::from(longest)).max(1) as i32;
+    (scale(width), scale(height))
+}
+
 /// image-data is `(width, height, rowstride, has_alpha, bits, channels, bytes)`.
+///
+/// Only 8-bit RGB (3 channels, no alpha) and RGBA (4 channels, alpha) up to
+/// [`MAX_IMAGE_DATA_SIDE`] are accepted, from at most
+/// [`MAX_IMAGE_DATA_BYTES`]. The result is sampled straight from `data`
+/// (nearest neighbour) into an RGBA icon no larger than [`ICON_MAX_PX`], so
+/// no full-size copy is ever made. The last row may end at its last pixel,
+/// as GdkPixbuf sends it.
 pub fn decode_image_data(
     width: i32,
     height: i32,
@@ -398,40 +425,45 @@ pub fn decode_image_data(
     channels: i32,
     data: &[u8],
 ) -> Option<IconSource> {
-    if width <= 0 || height <= 0 || width > 2048 || height > 2048 {
+    if width <= 0
+        || height <= 0
+        || width > MAX_IMAGE_DATA_SIDE
+        || height > MAX_IMAGE_DATA_SIDE
+        || bits != 8
+        || data.len() > MAX_IMAGE_DATA_BYTES
+    {
         return None;
     }
-    if bits != 8 || rowstride <= 0 {
+    let channels = match (has_alpha, channels) {
+        (true, 4) => 4,
+        (false, 3) => 3,
+        _ => return None,
+    };
+    let (w, h) = (width as usize, height as usize);
+    let row_bytes = w * channels;
+    let stride = usize::try_from(rowstride).ok()?;
+    if stride < row_bytes {
         return None;
     }
-    let channels = if has_alpha { 4 } else { channels };
-    if channels != 3 && channels != 4 {
+    let need = stride.checked_mul(h - 1)?.checked_add(row_bytes)?;
+    if data.len() < need {
         return None;
     }
-    let stride = rowstride as usize;
-    let need = stride.saturating_mul(height as usize);
-    if data.len() < need || stride < (width as usize).saturating_mul(channels as usize) {
-        return None;
-    }
-    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for row in 0..height as usize {
-        let start = row * stride;
-        for col in 0..width as usize {
-            let pixel = start + col * channels as usize;
-            let red = *data.get(pixel)?;
-            let green = *data.get(pixel + 1)?;
-            let blue = *data.get(pixel + 2)?;
-            let alpha = if channels == 4 {
-                *data.get(pixel + 3)?
-            } else {
-                255
-            };
-            rgba.extend_from_slice(&[red, green, blue, alpha]);
+    let (out_width, out_height) = fit_within(width, height, ICON_MAX_PX);
+    let (out_w, out_h) = (out_width as usize, out_height as usize);
+    let mut rgba = Vec::with_capacity(out_w * out_h * 4);
+    for y in 0..out_h {
+        let row = (y * h / out_h) * stride;
+        for x in 0..out_w {
+            let start = row + (x * w / out_w) * channels;
+            let pixel = &data[start..start + channels];
+            let alpha = if channels == 4 { pixel[3] } else { 255 };
+            rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], alpha]);
         }
     }
     Some(IconSource::Rgba {
-        width,
-        height,
+        width: out_width,
+        height: out_height,
         rgba,
     })
 }
@@ -650,5 +682,99 @@ mod tests {
         };
         assert_eq!((width, height), (2, 1));
         assert_eq!(rgba, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    /// RGBA or RGB test image: red is the column, green the row, blue 7,
+    /// alpha 200. `pad` bytes end every row but the last.
+    fn pattern(width: usize, height: usize, channels: usize, pad: usize) -> Vec<u8> {
+        let stride = width * channels + pad;
+        let mut data = vec![0; stride * (height - 1) + width * channels];
+        for y in 0..height {
+            for x in 0..width {
+                let at = y * stride + x * channels;
+                data[at] = x as u8;
+                data[at + 1] = y as u8;
+                data[at + 2] = 7;
+                if channels == 4 {
+                    data[at + 3] = 200;
+                }
+            }
+        }
+        data
+    }
+
+    fn rgba(icon: Option<IconSource>) -> (i32, i32, Vec<u8>) {
+        match icon {
+            Some(IconSource::Rgba {
+                width,
+                height,
+                rgba,
+            }) => (width, height, rgba),
+            other => panic!("expected rgba, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_data_channels_must_match_alpha() {
+        let data = vec![0; 2 * 2 * 5];
+        assert!(decode_image_data(2, 2, 10, true, 8, 5, &data).is_none());
+        assert!(decode_image_data(2, 2, 8, false, 8, 4, &data).is_none());
+        assert!(decode_image_data(2, 2, 6, true, 8, 3, &data).is_none());
+        assert!(decode_image_data(2, 2, 8, true, 16, 4, &data).is_none());
+        assert!(decode_image_data(2, 2, 8, true, 8, 4, &data).is_some());
+        assert!(decode_image_data(2, 2, 6, false, 8, 3, &data).is_some());
+    }
+
+    #[test]
+    fn image_data_over_the_size_caps_is_refused_before_decoding() {
+        let data = vec![0; 16];
+        assert!(
+            decode_image_data(MAX_IMAGE_DATA_SIDE + 1, 1, 4 * 513, true, 8, 4, &data).is_none()
+        );
+        assert!(decode_image_data(1, 2048, 4, true, 8, 4, &data).is_none());
+        assert!(decode_image_data(0, 1, 4, true, 8, 4, &data).is_none());
+        assert!(decode_image_data(1, -1, 4, true, 8, 4, &data).is_none());
+        let huge = vec![0; MAX_IMAGE_DATA_BYTES + 1];
+        assert!(decode_image_data(1, 1, 4, true, 8, 4, &huge).is_none());
+    }
+
+    #[test]
+    fn image_data_needs_a_valid_stride_and_enough_bytes() {
+        let data = pattern(4, 4, 4, 0);
+        assert!(decode_image_data(4, 4, 15, true, 8, 4, &data).is_none());
+        assert!(decode_image_data(4, 4, -16, true, 8, 4, &data).is_none());
+        assert!(decode_image_data(4, 4, 16, true, 8, 4, &data[..data.len() - 1]).is_none());
+        assert!(decode_image_data(4, 4, 20, true, 8, 4, &data).is_none());
+        // A short last row, as GdkPixbuf sends it, is enough.
+        let padded = pattern(4, 4, 4, 4);
+        assert_eq!(padded.len(), 20 * 3 + 16);
+        let (width, height, pixels) = rgba(decode_image_data(4, 4, 20, true, 8, 4, &padded));
+        assert_eq!((width, height), (4, 4));
+        assert_eq!(&pixels[4 * 5..4 * 6], &[1, 1, 7, 200]);
+    }
+
+    #[test]
+    fn image_data_is_downscaled_to_the_icon_size_keeping_aspect() {
+        let data = pattern(256, 128, 4, 0);
+        let (width, height, pixels) = rgba(decode_image_data(256, 128, 1024, true, 8, 4, &data));
+        assert_eq!((width, height), (128, 64));
+        assert_eq!(pixels.len(), 128 * 64 * 4);
+        // Output (x, y) samples input (2x, 2y).
+        let at = (10 * 128 + 33) * 4;
+        assert_eq!(&pixels[at..at + 4], &[66, 20, 7, 200]);
+
+        let data = pattern(512, 512, 3, 2);
+        let (width, height, pixels) = rgba(decode_image_data(512, 512, 1538, false, 8, 3, &data));
+        assert_eq!((width, height), (128, 128));
+        assert_eq!(pixels.len(), 128 * 128 * 4);
+        let at = (127 * 128 + 127) * 4;
+        assert_eq!(
+            &pixels[at..at + 4],
+            &[(508 % 256) as u8, (508 % 256) as u8, 7, 255]
+        );
+
+        assert_eq!(fit_within(64, 32, 128), (64, 32));
+        assert_eq!(fit_within(512, 1, 128), (128, 1));
+        assert_eq!(fit_within(100, 512, 128), (25, 128));
     }
 }
