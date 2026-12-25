@@ -3,9 +3,11 @@
 //!
 //! Any session peer can send that hint, so it only runs a program that
 //! `exec_allowlist` in `config.toml` names by absolute path. The list is
-//! empty by default, which turns the hint off. Both the allowlist entry and
-//! the hinted program are canonicalized, so a symlink cannot stand in for
-//! an allowed program, and the canonical path is what gets spawned.
+//! empty by default, which turns the hint off. The hinted program must
+//! equal a list entry literally: a symlink is not widened to its target,
+//! or to another name for the same file. The path is still canonicalized
+//! to confirm it is an existing executable regular file, and the literal
+//! entry is what gets spawned so `argv[0]` stays as listed.
 //!
 //! The control interface (`Invoke`, `InvokeHistory`) never reaches this
 //! module: only a click on the card does.
@@ -40,7 +42,7 @@ impl fmt::Display for Rejected {
     }
 }
 
-/// The canonical program to spawn for `argv`, or why it must not run.
+/// The literal allowlist path to spawn for `argv`, or why it must not run.
 pub fn check(argv: &[String], allowlist: &[String]) -> Result<PathBuf, Rejected> {
     if allowlist.is_empty() {
         return Err(Rejected::Disabled);
@@ -50,6 +52,9 @@ pub fn check(argv: &[String], allowlist: &[String]) -> Result<PathBuf, Rejected>
     if !path.is_absolute() {
         return Err(Rejected::Relative(program.clone()));
     }
+    // Canonicalize only to prove the file exists and is a regular
+    // executable. Matching and spawning use the literal path so a
+    // symlink allowlist is not widened, and argv[0] is preserved.
     let canonical = std::fs::canonicalize(path).map_err(|_| Rejected::Missing(program.clone()))?;
     let metadata = std::fs::metadata(&canonical).map_err(|_| Rejected::Missing(program.clone()))?;
     if !metadata.is_file() {
@@ -58,16 +63,14 @@ pub fn check(argv: &[String], allowlist: &[String]) -> Result<PathBuf, Rejected>
     if metadata.permissions().mode() & 0o111 == 0 {
         return Err(Rejected::NotExecutable(program.clone()));
     }
-    let allowed = allowlist
-        .iter()
-        .map(Path::new)
-        .filter(|entry| entry.is_absolute())
-        .filter_map(|entry| std::fs::canonicalize(entry).ok())
-        .any(|entry| entry == canonical);
+    let allowed = allowlist.iter().any(|entry| {
+        let listed = Path::new(entry);
+        listed.is_absolute() && entry == program
+    });
     if !allowed {
         return Err(Rejected::NotAllowed(program.clone()));
     }
-    Ok(canonical)
+    Ok(path.to_path_buf())
 }
 
 /// Spawns an already-checked program. Swapped out in tests.
@@ -218,32 +221,49 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_listed_absolute_program_passes_with_its_canonical_path() {
+    fn a_listed_absolute_program_passes_with_its_literal_path() {
         let scratch = Scratch::new("pass");
         let program = scratch.program("tool", 0o755);
-        let canonical = std::fs::canonicalize(&program).unwrap();
         let argv = vec![s(&program), "--flag".into()];
-        assert_eq!(check(&argv, &[s(&program)]), Ok(canonical));
+        assert_eq!(check(&argv, &[s(&program)]), Ok(program));
     }
 
     #[test]
-    fn symlinks_are_compared_by_their_targets() {
+    fn allowing_a_symlink_permits_only_that_literal_path() {
         let scratch = Scratch::new("link");
         let real = scratch.program("real", 0o755);
         let other = scratch.program("other", 0o755);
         let link = scratch.dir.join("link");
         symlink(&real, &link).expect("symlink");
-        let canonical = std::fs::canonicalize(&real).unwrap();
+        let other_link = scratch.dir.join("other-link");
+        symlink(&real, &other_link).expect("other link");
 
-        // A link to an allowed program runs the allowed program.
-        assert_eq!(check(&[s(&link)], &[s(&real)]), Ok(canonical.clone()));
-        // An allowed link admits its target, not whatever else it is named.
-        assert_eq!(check(&[s(&real)], &[s(&link)]), Ok(canonical));
+        // A symlink-to-target matches ONLY the literal allowlisted symlink
+        // path, preserving argv[0]. It does not widen to the target binary.
+        let spawned = check(&[s(&link)], &[s(&link)]).expect("literal symlink");
+        assert_eq!(spawned, link);
+        assert_ne!(spawned, real);
+        assert_ne!(spawned, std::fs::canonicalize(&real).unwrap());
+        // The target binary is not permitted unless it is listed.
+        assert_eq!(
+            check(&[s(&real)], &[s(&link)]),
+            Err(Rejected::NotAllowed(s(&real)))
+        );
+        // Another symlink to the same target is not permitted.
+        assert_eq!(
+            check(&[s(&other_link)], &[s(&link)]),
+            Err(Rejected::NotAllowed(s(&other_link)))
+        );
+        // Listing the target does not admit a symlink to it.
+        assert_eq!(
+            check(&[s(&link)], &[s(&real)]),
+            Err(Rejected::NotAllowed(s(&link)))
+        );
         // A link to something else does not borrow the allowed name.
         let decoy = scratch.dir.join("decoy");
         symlink(&other, &decoy).expect("decoy");
         assert_eq!(
-            check(&[s(&decoy)], &[s(&real)]),
+            check(&[s(&decoy)], &[s(&link)]),
             Err(Rejected::NotAllowed(s(&decoy)))
         );
     }

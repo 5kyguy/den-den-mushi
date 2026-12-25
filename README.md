@@ -426,18 +426,22 @@ program on the session bus can send that hint, so it is off by default. It
 runs only when `config.toml` lists the program by absolute path:
 
 ```toml
-exec_allowlist = ["/usr/bin/swappy", "/usr/bin/xdg-open"]
+exec_allowlist = ["/usr/bin/swappy", "/usr/local/bin/my-handler"]
 ```
+
+The sender controls `argv[1..]`. Never allowlist interpreters, shells, or
+URI/file openers (`sh`, `bash`, `env`, `python`, `xdg-open`).
 
 - An empty or missing `exec_allowlist` turns the hint off. The hint is then
   ignored: it does not run and does not make the card clickable.
 - The hint's program must be an absolute path to an existing, executable
   regular file. Relative names (`swappy`), missing files, directories, and
   anything not on the list are refused and logged, never run.
-- Both the list entry and the program are resolved through symlinks, and
-  the resolved paths must match. A relative list entry never matches. The
-  resolved path is what runs, with the rest of the array as arguments and no
-  shell.
+- The hint's program must equal a list entry literally. A symlink is not
+  widened to its target, or to another name for the same file. The path is
+  still resolved to confirm it exists. A relative list entry never matches.
+  The listed path is what runs, with the rest of the array as arguments and
+  no shell, so `argv[0]` stays as listed.
 - Only a left click on the card runs it. `Invoke`, `InvokeHistory`,
   `den-den-mushi invoke`, a click in the history panel, and action buttons
   send `ActionInvoked` as usual but never run the program.
@@ -534,7 +538,8 @@ systemctl --user enable --now den-den-mushi.service
 service file for D-Bus activation. Do not install it while another
 notification server is still starting. `contrib/dbus/com.skyguy.DenDenMushi.service`
 is its pair for the control name, so a CLI call can start the daemon too;
-install both or neither.
+install both or neither. `Exec=` in both `.service` files assumes
+`~/.local/bin`; the AUR package installs `/usr/bin` instead.
 
 ## Theme
 

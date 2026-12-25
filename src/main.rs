@@ -154,8 +154,8 @@ den-den-mushi — freedesktop notification daemon
 
 Usage:
   den-den-mushi              Run the daemon
-  den-den-mushi --replace    Replace another owner of org.freedesktop.Notifications
-                             and com.skyguy.DenDenMushi
+  den-den-mushi --replace    Replace another owner of both names:
+                             org.freedesktop.Notifications and com.skyguy.DenDenMushi
   den-den-mushi dismiss      Close the newest card
   den-den-mushi dismiss --all
                              Close every card

@@ -147,7 +147,9 @@ impl NotificationService {
         let exec = if self.shared.config.exec_allowlist.is_empty() {
             None
         } else {
-            hint_string(&hints, "r2-d2-exec-argv").and_then(|value| parse_exec_argv(&value))
+            hint_string(&hints, "r2-d2-exec-argv")
+                .and_then(|value| parse_exec_argv(&value))
+                .filter(|argv| crate::exec::check(argv, &self.shared.config.exec_allowlist).is_ok())
         };
         let stack_tag = stack_tag_from(&hints);
         if exec.is_some() {
@@ -937,6 +939,10 @@ pub async fn serve(
         .await
         .map_err(|error| error.to_string())?;
 
+    // Claim the control name first. If it is already owned, fail before
+    // taking org.freedesktop.Notifications, so a restart loop cannot grab
+    // and drop notifications every second.
+    claim(&control_connection, CONTROL_NAME, replace, "").await?;
     claim(
         &connection,
         NOTIFICATIONS_NAME,
@@ -944,7 +950,6 @@ pub async fn serve(
         " (the r2-d2 shell notification server also claims this name)",
     )
     .await?;
-    claim(&control_connection, CONTROL_NAME, replace, "").await?;
 
     // Both names were requested with AllowReplacement, so `--replace` hands
     // them to a newer daemon. Nothing else would ever tell this process: it
@@ -1510,7 +1515,7 @@ mod tests {
     }
 
     #[test]
-    fn a_card_click_runs_an_allowed_program_by_its_canonical_path() {
+    fn a_card_click_runs_an_allowed_program_by_its_literal_path() {
         let scratch = crate::exec::tests::Scratch::new("click");
         let program = scratch.program("tool", 0o755);
         let (shared, launches, mut signals) = exec_shared(std::slice::from_ref(&program));
@@ -1522,10 +1527,7 @@ mod tests {
         shared.activate_card(3, "default");
         assert_eq!(
             *launches.lock().unwrap(),
-            vec![(
-                std::fs::canonicalize(&program).unwrap(),
-                vec!["--open".to_string()]
-            )]
+            vec![(program.clone(), vec!["--open".to_string()])]
         );
         assert!(drain(&mut signals).contains(&OutSignal::Action {
             id: 3,
@@ -1610,6 +1612,27 @@ mod tests {
         let note = kept.active.get(&id).expect("shown");
         assert_eq!(note.exec.as_deref(), Some(&["/bin/true".to_string()][..]));
         assert!(note.has_default);
+        drop(kept);
+
+        // A parseable hint the allowlist will refuse does not make the
+        // card clickable, and is not kept for a later click.
+        let refused = || {
+            let mut hints = HashMap::new();
+            hints.insert(
+                "r2-d2-exec-argv".to_string(),
+                OwnedValue::try_from(Value::from(r#"["/bin/false"]"#)).unwrap(),
+            );
+            hints
+        };
+        let (shared, _launches, _signals) = exec_shared(&[PathBuf::from("/bin/true")]);
+        let service = NotificationService {
+            shared: Arc::clone(&shared),
+        };
+        let id = service.notify("r2-d2", 0, "", "shot", "", vec![], refused(), -1);
+        let kept = shared.inner.lock().expect("notification map");
+        let note = kept.active.get(&id).expect("shown");
+        assert!(note.exec.is_none());
+        assert!(!note.has_default);
     }
 
     #[test]

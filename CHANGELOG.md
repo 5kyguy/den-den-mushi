@@ -13,10 +13,12 @@ see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
 ### Security
 
 - `r2-d2-exec-argv` is off by default. It runs only a program that
-  `exec_allowlist` in `config.toml` names by absolute path, compared
-  after resolving symlinks on both sides, and only on a left click on the
-  card. `Invoke`, `InvokeHistory`, `den-den-mushi invoke`, panel clicks,
-  and action buttons never run it. `SetSettings` cannot change the list.
+  `exec_allowlist` in `config.toml` names by absolute path, matched
+  literally (a symlink is not widened to its target), and only on a left
+  click on the card. `Invoke`, `InvokeHistory`, `den-den-mushi invoke`,
+  panel clicks, and action buttons never run it. `SetSettings` cannot
+  change the list. The sender controls `argv[1..]`; do not allowlist
+  interpreters, shells, or URI/file openers.
 
 ### Changed
 
@@ -27,6 +29,8 @@ see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
   to `org.freedesktop.Notifications` must use the new destination. The
   freedesktop interface itself is unchanged.
 - `--replace` replaces the owner of both names.
+- Upgrading from v0.3.0 requires restarting the daemon
+  (`den-den-mushi --replace`).
 - `contrib/dbus/com.skyguy.DenDenMushi.service` pairs the optional
   activation file with the new name.
 
