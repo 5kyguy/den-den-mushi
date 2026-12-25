@@ -189,23 +189,85 @@ pub fn display_app(name: &str) -> String {
     }
 }
 
+/// Action buttons kept per notification, not counting `default`.
+pub const MAX_ACTIONS: usize = 8;
+/// A longer action key is dropped, not cut: a cut key would come back in
+/// `ActionInvoked` as a key the client never sent.
+pub const MAX_ACTION_KEY_BYTES: usize = 256;
+/// Button labels are cut to this many characters.
+pub const MAX_ACTION_LABEL_CHARS: usize = 64;
+/// Key/label pairs read from the flat list. The rest is ignored.
+pub const MAX_ACTION_PAIRS_SCANNED: usize = 64;
+/// A glyph is one icon, maybe a short emoji sequence. Longer hints are cut.
+pub const MAX_GLYPH_BYTES: usize = 32;
+
+/// The longest prefix of `text` that fits in `max` bytes and ends on a
+/// character boundary.
+pub fn truncate_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The first `max` characters of `text`.
+pub fn truncate_chars(text: &str, max: usize) -> &str {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
+}
+
+/// The glyph cap shared by the bus, history, and the card.
+pub fn cap_glyph(text: &str) -> &str {
+    truncate_bytes(text, MAX_GLYPH_BYTES)
+}
+
+/// A key/label pair within the caps: the key whole, the label cut.
+/// `None` for an empty or oversized key.
+pub fn bound_action(key: &str, label: &str) -> Option<(String, String)> {
+    if key.is_empty() || key.len() > MAX_ACTION_KEY_BYTES {
+        return None;
+    }
+    Some((
+        key.to_string(),
+        truncate_chars(label, MAX_ACTION_LABEL_CHARS).to_string(),
+    ))
+}
+
 /// Freedesktop actions arrive as a flat list of key, label, key, label.
 /// The `default` key is the left-click action and is not drawn as a button.
+/// At most [`MAX_ACTIONS`] buttons are kept, from the first
+/// [`MAX_ACTION_PAIRS_SCANNED`] pairs.
 pub fn pair_actions(actions: &[String]) -> (Vec<(String, String)>, bool) {
     let mut pairs = Vec::new();
     let mut has_default = false;
-    let mut index = 0;
-    while index + 1 < actions.len() {
-        let key = actions[index].clone();
-        let label = actions[index + 1].clone();
+    for pair in actions.chunks_exact(2).take(MAX_ACTION_PAIRS_SCANNED) {
+        let (key, label) = (&pair[0], &pair[1]);
         if key == "default" {
             has_default = true;
-        } else if !key.is_empty() && !label.is_empty() {
-            pairs.push((key, label));
+        } else if label.is_empty() || pairs.len() >= MAX_ACTIONS {
+            continue;
+        } else if let Some(bounded) = bound_action(key, label) {
+            pairs.push(bounded);
         }
-        index += 2;
     }
     (pairs, has_default)
+}
+
+/// Countdown left after `elapsed_ms` of monotonic time. A negative or
+/// non-finite step drains nothing, and the result is never negative.
+pub fn drain_countdown(remaining_ms: f64, elapsed_ms: f64) -> f64 {
+    let step = if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
+        elapsed_ms
+    } else {
+        0.0
+    };
+    (remaining_ms - step).max(0.0)
 }
 
 pub fn glyph_for(
@@ -216,7 +278,7 @@ pub fn glyph_for(
     hint: Option<&str>,
 ) -> String {
     if let Some(hint) = hint.map(str::trim).filter(|hint| !hint.is_empty()) {
-        return hint.to_string();
+        return cap_glyph(hint).to_string();
     }
     if battery {
         return GLYPH_BATTERY.to_string();
@@ -377,6 +439,71 @@ pub fn decode_image_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncation_keeps_utf8_boundaries() {
+        assert_eq!(truncate_bytes("abc", 8), "abc");
+        // "é" is two bytes; cutting inside it backs off to the boundary.
+        assert_eq!(truncate_bytes("aé", 2), "a");
+        assert_eq!(truncate_bytes("aé", 3), "aé");
+        assert_eq!(truncate_bytes("🔔🔔", 5), "🔔");
+        assert_eq!(truncate_chars("héllo", 2), "hé");
+        assert_eq!(truncate_chars("hé", 5), "hé");
+    }
+
+    #[test]
+    fn actions_are_capped_in_count_key_and_label() {
+        let mut flat = vec!["default".to_string(), "Open".to_string()];
+        for index in 0..(MAX_ACTIONS + 5) {
+            flat.push(format!("k{index}"));
+            flat.push(format!("Label {index}"));
+        }
+        let (pairs, has_default) = pair_actions(&flat);
+        assert!(has_default);
+        assert_eq!(pairs.len(), MAX_ACTIONS);
+        assert_eq!(pairs[0], ("k0".to_string(), "Label 0".to_string()));
+
+        let long_key = "k".repeat(MAX_ACTION_KEY_BYTES + 1);
+        let long_label = "é".repeat(MAX_ACTION_LABEL_CHARS + 10);
+        let (pairs, _) =
+            pair_actions(&[long_key, "Dropped".into(), "ok".into(), long_label.clone()]);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, "ok");
+        assert_eq!(pairs[0].1.chars().count(), MAX_ACTION_LABEL_CHARS);
+        assert!(long_label.starts_with(&pairs[0].1));
+    }
+
+    #[test]
+    fn a_default_past_the_scan_window_is_ignored() {
+        let mut flat = Vec::new();
+        for index in 0..MAX_ACTION_PAIRS_SCANNED {
+            flat.push(format!("k{index}"));
+            flat.push(String::new());
+        }
+        flat.push("default".into());
+        flat.push("Open".into());
+        let (pairs, has_default) = pair_actions(&flat);
+        assert!(pairs.is_empty());
+        assert!(!has_default);
+    }
+
+    #[test]
+    fn glyph_hints_are_capped() {
+        let hint = "\u{f009a}".repeat(20);
+        let glyph = glyph_for("app", "", false, Urgency::Normal, Some(&hint));
+        assert!(glyph.len() <= MAX_GLYPH_BYTES);
+        assert!(hint.starts_with(&glyph));
+        assert!(!glyph.is_empty());
+    }
+
+    #[test]
+    fn countdown_drains_by_elapsed_time_only() {
+        assert_eq!(drain_countdown(1_000.0, 250.0), 750.0);
+        assert_eq!(drain_countdown(100.0, 250.0), 0.0);
+        assert_eq!(drain_countdown(100.0, -50.0), 100.0);
+        assert_eq!(drain_countdown(100.0, f64::NAN), 100.0);
+        assert_eq!(drain_countdown(100.0, 0.0), 100.0);
+    }
 
     #[test]
     fn user_dismiss_reason_is_two() {

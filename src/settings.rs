@@ -12,11 +12,8 @@
 
 use crate::theme::{FileConfig, Settings};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Override for one changeable setting. `None` is "no override".
 ///
@@ -136,7 +133,7 @@ pub fn store_overlay(path: &Path, overlay: &Overlay) -> Result<(), String> {
     let mut text = serde_json::to_string_pretty(overlay)
         .map_err(|error| format!("could not encode settings ({error})"))?;
     text.push('\n');
-    write_private(path, text.as_bytes()).map_err(|error| error.to_string())
+    crate::fsutil::write_private(path, text.as_bytes()).map_err(|error| error.to_string())
 }
 
 /// Where the effective value of a setting came from.
@@ -222,73 +219,12 @@ pub fn report(config: &FileConfig, overlay: &Overlay) -> SettingsReport {
     }
 }
 
-/// Write `bytes` by renaming a temp file in the same directory.
-///
-/// Readers see the previous file or the new file. A crash during the write
-/// leaves the previous file in place.
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    prepare_parent(path)?;
-    let tmp = temp_path(path);
-    if let Err(error) = write_temp(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(error);
-    }
-    fs::rename(&tmp, path)?;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
-}
-
-fn write_temp(tmp: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-fn prepare_parent(path: &Path) -> io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    fs::create_dir_all(parent)?;
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-fn temp_path(path: &Path) -> std::path::PathBuf {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("settings.json");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let tmp_name = format!(".{name}.{}.{nanos}.tmp", std::process::id());
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => std::path::PathBuf::from(tmp_name),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 

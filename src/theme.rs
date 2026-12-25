@@ -89,35 +89,46 @@ pub struct Theme {
     pub source: String,
 }
 
-pub fn config_dir() -> PathBuf {
-    xdg_dir("XDG_CONFIG_HOME", ".config").join("den-den-mushi")
+/// `None` when neither `XDG_CONFIG_HOME` nor `HOME` is an absolute path.
+/// Every path below follows the same rule: there is no shared fallback
+/// such as `/tmp`, where another user could plant the files first.
+pub fn config_dir() -> Option<PathBuf> {
+    xdg_dir("XDG_CONFIG_HOME", ".config").map(|dir| dir.join("den-den-mushi"))
 }
 
-pub fn state_dir() -> PathBuf {
-    xdg_dir("XDG_STATE_HOME", ".local/state").join("den-den-mushi")
+pub fn state_dir() -> Option<PathBuf> {
+    xdg_dir("XDG_STATE_HOME", ".local/state").map(|dir| dir.join("den-den-mushi"))
 }
 
-pub fn dnd_path() -> PathBuf {
-    state_dir().join("dnd")
+pub fn dnd_path() -> Option<PathBuf> {
+    state_dir().map(|dir| dir.join("dnd"))
 }
 
-pub fn history_path() -> PathBuf {
-    state_dir().join("history.json")
+pub fn history_path() -> Option<PathBuf> {
+    state_dir().map(|dir| dir.join("history.json"))
 }
 
 /// Runtime settings overrides. The daemon writes this file;
 /// `config.toml` is never rewritten.
-pub fn settings_path() -> PathBuf {
-    state_dir().join("settings.json")
+pub fn settings_path() -> Option<PathBuf> {
+    state_dir().map(|dir| dir.join("settings.json"))
 }
 
-pub fn config_path() -> PathBuf {
-    config_dir().join("config.toml")
+pub fn config_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("config.toml"))
 }
 
 /// Per-app rules. `config.toml` is not rewritten; this file is.
-pub fn rules_path() -> PathBuf {
-    config_dir().join("rules.toml")
+pub fn rules_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("rules.toml"))
+}
+
+/// Error for a write that has nowhere private to go.
+pub fn no_state_dir() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "no state directory (HOME and XDG_STATE_HOME are unset or relative)",
+    )
 }
 
 /// Default number of history entries. `history_max` in config.toml overrides it.
@@ -126,34 +137,41 @@ pub const DEFAULT_HISTORY_MAX: usize = 100;
 pub const HISTORY_MAX_LIMIT: usize = 10_000;
 
 pub fn style_paths() -> Vec<PathBuf> {
-    let mut paths = vec![config_dir().join("style.css")];
+    let mut paths: Vec<PathBuf> = config_dir()
+        .map(|dir| dir.join("style.css"))
+        .into_iter()
+        .collect();
     if let Some(root) = std::env::var_os("R2D2_PATH") {
         paths.push(PathBuf::from(root).join("config/den-den-mushi/style.css"));
     }
     paths
 }
 
-pub fn theme_json_path() -> PathBuf {
-    xdg_dir("XDG_STATE_HOME", ".local/state").join("r2-d2/theme.json")
+pub fn theme_json_path() -> Option<PathBuf> {
+    xdg_dir("XDG_STATE_HOME", ".local/state").map(|dir| dir.join("r2-d2/theme.json"))
 }
 
-fn xdg_dir(var: &str, fallback: &str) -> PathBuf {
-    if let Some(value) = std::env::var_os(var) {
-        if !value.is_empty() {
-            return PathBuf::from(value);
-        }
+fn xdg_dir(var: &str, fallback: &str) -> Option<PathBuf> {
+    resolve_xdg_dir(
+        std::env::var_os(var).map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        fallback,
+    )
+}
+
+/// The XDG base directory spec ignores a relative `XDG_*` value. A relative
+/// or missing `HOME` has no fallback: the caller skips the file.
+fn resolve_xdg_dir(xdg: Option<PathBuf>, home: Option<PathBuf>, fallback: &str) -> Option<PathBuf> {
+    if let Some(dir) = xdg.filter(|dir| dir.is_absolute()) {
+        return Some(dir);
     }
-    home_dir().join(fallback)
-}
-
-fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
+    home.filter(|home| home.is_absolute())
+        .map(|home| home.join(fallback))
 }
 
 pub fn read_dnd() -> bool {
-    fs::read_to_string(dnd_path())
+    dnd_path()
+        .and_then(|path| fs::read_to_string(path).ok())
         .map(|text| {
             let text = text.trim();
             text == "1" || text.eq_ignore_ascii_case("on") || text.eq_ignore_ascii_case("true")
@@ -161,12 +179,10 @@ pub fn read_dnd() -> bool {
         .unwrap_or(false)
 }
 
+/// `0600` file in a `0700` directory, replaced atomically.
 pub fn write_dnd(on: bool) -> std::io::Result<()> {
-    let path = dnd_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, if on { "1\n" } else { "0\n" })
+    let path = dnd_path().ok_or_else(no_state_dir)?;
+    crate::fsutil::write_private(&path, if on { b"1\n" } else { b"0\n" })
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -188,7 +204,9 @@ pub struct FileConfig {
 
 impl FileConfig {
     pub fn load() -> Self {
-        let path = config_path();
+        let Some(path) = config_path() else {
+            return Self::default();
+        };
         let Ok(text) = fs::read_to_string(&path) else {
             return Self::default();
         };
@@ -254,7 +272,7 @@ fn clamp_history_max(value: Option<u64>) -> usize {
 pub fn load_theme() -> Theme {
     let mut palette = Palette::fallback_dark();
     let mut source = String::from("fallback");
-    if let Some(live) = read_theme_json(&theme_json_path()) {
+    if let Some(live) = theme_json_path().and_then(|path| read_theme_json(&path)) {
         palette = live;
         source = "theme.json".into();
     }
@@ -294,7 +312,7 @@ pub fn load_theme() -> Theme {
 }
 
 fn theme_json_is_newer_than_style() -> bool {
-    let json_time = mtime(&theme_json_path());
+    let json_time = theme_json_path().and_then(|path| mtime(&path));
     let style_time = style_paths().into_iter().find_map(|path| mtime(&path));
     match (json_time, style_time) {
         (Some(json), Some(style)) => json >= style,
@@ -391,6 +409,43 @@ fn normalize_hex(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_paths_have_no_tmp_fallback() {
+        assert_eq!(resolve_xdg_dir(None, None, ".local/state"), None);
+        assert_eq!(
+            resolve_xdg_dir(None, Some(PathBuf::from("relative/home")), ".local/state"),
+            None
+        );
+        assert_eq!(
+            resolve_xdg_dir(Some(PathBuf::new()), None, ".local/state"),
+            None
+        );
+        assert_eq!(
+            resolve_xdg_dir(Some(PathBuf::from("state")), None, ".local/state"),
+            None
+        );
+    }
+
+    #[test]
+    fn state_paths_prefer_an_absolute_xdg_dir_then_home() {
+        assert_eq!(
+            resolve_xdg_dir(
+                Some(PathBuf::from("/xdg/state")),
+                Some(PathBuf::from("/home/sky")),
+                ".local/state"
+            ),
+            Some(PathBuf::from("/xdg/state"))
+        );
+        assert_eq!(
+            resolve_xdg_dir(
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("/home/sky")),
+                ".local/state"
+            ),
+            Some(PathBuf::from("/home/sky/.local/state"))
+        );
+    }
 
     #[test]
     fn template_placeholders_fill_with_the_dark_fallback() {

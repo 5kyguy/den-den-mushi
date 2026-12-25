@@ -6,7 +6,7 @@ use gtk4 as gtk;
 
 use crate::gaps::{self, Insets};
 use crate::model::{
-    display_app, relative_time, IconSource, Note, REASON_DISMISSED, REASON_EXPIRED,
+    display_app, drain_countdown, relative_time, IconSource, Note, REASON_DISMISSED, REASON_EXPIRED,
 };
 use crate::motion::{self, YTrack};
 use crate::panel_ui::{self, Panel};
@@ -139,6 +139,9 @@ struct Shell {
     cards: Vec<LiveCard>,
     self_weak: Weak<RefCell<Shell>>,
     frame_armed: bool,
+    /// When the expiry countdown last ran. Monotonic, so a wall-clock jump
+    /// or a late GLib tick cannot hide a card early or stall it.
+    last_tick: Instant,
     last_integrate: Instant,
     last_frame_us: i64,
     provider: gtk::CssProvider,
@@ -228,6 +231,7 @@ impl Shell {
             cards: Vec::new(),
             self_weak: Weak::new(),
             frame_armed: false,
+            last_tick: Instant::now(),
             last_integrate: Instant::now(),
             last_frame_us: 0,
             provider,
@@ -271,13 +275,16 @@ impl Shell {
             }
         }
 
+        let now = Instant::now();
+        let elapsed_ms = now.saturating_duration_since(self.last_tick).as_secs_f64() * 1000.0;
+        self.last_tick = now;
         let mut finished = Vec::new();
         for card in &mut self.cards {
             update_hover(card);
             update_relative_time(card);
             if !card.leaving && !card.paused.get() {
                 if let Some(total) = card.expire_ms {
-                    card.remaining_ms = (card.remaining_ms - 16.0).max(0.0);
+                    card.remaining_ms = drain_countdown(card.remaining_ms, elapsed_ms);
                     let fraction = if total == 0 {
                         0.0
                     } else {
@@ -328,7 +335,9 @@ impl Shell {
     /// startup config and applies it; applying what is already running
     /// does nothing.
     fn follow_settings(&mut self) {
-        let overlay = crate::settings::load_overlay(&theme::settings_path());
+        let overlay = theme::settings_path()
+            .map(|path| crate::settings::load_overlay(&path))
+            .unwrap_or_default();
         let _ = self.commands.send(UiCommand::ApplyOverlay(overlay));
     }
 
@@ -603,15 +612,13 @@ impl Watched {
                 (path, modified)
             })
             .collect();
-        let theme_json = std::fs::metadata(theme::theme_json_path())
-            .and_then(|meta| meta.modified())
-            .ok();
-        let dnd = std::fs::metadata(theme::dnd_path())
-            .and_then(|meta| meta.modified())
-            .ok();
-        let settings = std::fs::metadata(theme::settings_path())
-            .and_then(|meta| meta.modified())
-            .ok();
+        let modified = |path: Option<std::path::PathBuf>| {
+            path.and_then(|path| std::fs::metadata(path).ok())
+                .and_then(|meta| meta.modified().ok())
+        };
+        let theme_json = modified(theme::theme_json_path());
+        let dnd = modified(theme::dnd_path());
+        let settings = modified(theme::settings_path());
         Self {
             style,
             theme_json,
@@ -1107,7 +1114,9 @@ fn refill_icon(slot: &gtk::Box, note: &Note) {
             height,
             rgba,
         } => texture_image(width, height, rgba),
-        IconSource::File(path) => rounded_icon(gtk::Image::from_file(path)),
+        // The bus side decodes file icons into `Rgba`; GTK never opens a
+        // path a client sent. One that could not be decoded is a glyph.
+        IconSource::File(_) => glyph_widget(&note.glyph_fallback),
         IconSource::IconName(name) if icon_exists(name) => {
             rounded_icon(gtk::Image::from_icon_name(name))
         }
@@ -1141,7 +1150,7 @@ fn rounded_icon(image: gtk::Image) -> gtk::Widget {
 }
 
 fn glyph_widget(text: &str) -> gtk::Widget {
-    let label = gtk::Label::new(Some(text));
+    let label = gtk::Label::new(Some(crate::model::cap_glyph(text)));
     label.add_css_class("glyph");
     label.upcast()
 }
@@ -1156,7 +1165,7 @@ fn refill_actions(box_: &gtk::Box, note: &Note, invoke: impl Fn(String) + Clone 
     while let Some(child) = box_.first_child() {
         box_.remove(&child);
     }
-    for (key, label) in &note.actions {
+    for (key, label) in note.actions.iter().take(crate::model::MAX_ACTIONS) {
         let button = gtk::Button::with_label(label);
         button.add_css_class("action");
         let invoke = invoke.clone();
