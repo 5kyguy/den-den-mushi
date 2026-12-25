@@ -58,7 +58,14 @@ markup subset and rebuilt before GTK sees them: only a short list of
 formatting tags is kept, `<span>` keeps color and style attributes only,
 `<img>` and unknown tags are dropped, and stray `<` or `&` are escaped. A
 link (`<a href>`) shows its text underlined; the daemon never opens a URL
-from a notification. Image data and icon files are decoded locally by GTK.
+from a notification.
+
+GTK never opens an icon path a client sends. The bus side reads an icon
+file only when it is a regular file of at most 8 MiB, decodes it with
+gdk-pixbuf, refuses images over 4096 px a side, and hands the card a copy
+of at most 128 px a side. `image-data` is refused over 512 px a side or
+2 MiB and sampled down to the same 128 px. An icon that fails a check shows
+the fallback glyph. History keeps the icon path, never pixel data.
 
 ## Reporting a vulnerability
 
