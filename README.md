@@ -269,7 +269,8 @@ then the body clamped to two lines. A dismissed row (closed by hand, or
 suppressed by mute or do not disturb) has a muted title and says so in its
 tooltip. Hover shows ×, which calls `RemoveHistory`. A click calls
 `InvokeHistory`. With keyboard focus, Tab moves between rows, Enter or
-Space invokes, and Delete removes; focus shows × like hover does. An empty list says `All caught up.`
+Space invokes, and Delete removes; focus shows × like hover does. An
+empty list says `All caught up.`
 
 The panel is a client of the control API below. It does not keep a
 second copy of history or of do not disturb.
