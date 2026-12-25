@@ -37,6 +37,9 @@ fn main() {
         Some("-h") | Some("--help") | Some("help") => {
             print_help();
         }
+        Some("-V") | Some("--version") => {
+            println!("{}", cli::version_line());
+        }
         Some("dnd") => {
             let rest: Vec<String> = args.collect();
             let refs: Vec<&str> = rest.iter().map(String::as_str).collect();
@@ -157,6 +160,7 @@ Usage:
   den-den-mushi              Run the daemon
   den-den-mushi --replace    Replace another owner of both names:
                              org.freedesktop.Notifications and com.skyguy.DenDenMushi
+  den-den-mushi --version    Print the version (also -V)
   den-den-mushi dismiss      Close the newest card
   den-den-mushi dismiss --all
                              Close every card

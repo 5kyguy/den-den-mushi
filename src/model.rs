@@ -339,53 +339,337 @@ pub fn parse_exec_argv(value: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// Drop `<img>` tags without splicing the surrounding bytes into a new one.
-///
-/// A `<` opens a tag that runs to the next `>`. Only a tag whose own name is
-/// `img` is removed. Deleting a shorter inner match would turn
-/// `<im<img src="decoy">g src="beacon">` into a live image tag.
-pub fn strip_image_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open) = rest.find('<') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open..];
-        let close = after
-            .find('>')
-            .map(|index| index + 1)
-            .unwrap_or(after.len());
-        let tag = &after[..close];
-        if !is_image_tag(tag) {
-            out.push_str(tag);
-        }
-        rest = &after[close..];
+/// Notification bodies may carry the freedesktop markup subset. Only these
+/// tags reach Pango; any other tag is dropped and its text kept. `a`
+/// becomes underlined text, so a card never opens a link a sender chose.
+const BODY_TAGS: &[&str] = &[
+    "b", "i", "u", "s", "tt", "sub", "sup", "small", "big", "span", "a",
+];
+
+/// `span` keeps color and style only: a size, font, or rise from the
+/// sender could blow a card past its clamp.
+const SPAN_ATTRS: &[&str] = &[
+    "foreground",
+    "fgcolor",
+    "color",
+    "background",
+    "bgcolor",
+    "weight",
+    "style",
+    "underline",
+    "strikethrough",
+];
+
+/// Deeper nesting than this is dropped rather than handed to Pango.
+const MAX_TAG_DEPTH: usize = 16;
+
+/// A body as Pango markup that always parses. Allowed tags are rebuilt
+/// from scratch, unknown tags and images are dropped, `<br>` is a line
+/// break, a stray `<`, `>`, or `&` is escaped, and every tag left open is
+/// closed. Escaped entities pass through unchanged.
+pub fn body_markup(body: &str) -> String {
+    sanitize_body(body, true)
+}
+
+/// The same body with every tag dropped: the fallback when Pango refuses
+/// a value inside an allowed tag.
+pub fn body_markup_plain(body: &str) -> String {
+    sanitize_body(body, false)
+}
+
+/// Keep the first `max` lines of sanitized body markup, ending the last
+/// kept line with an ellipsis when lines were dropped. Returns the markup,
+/// still balanced, and how many lines it holds.
+pub fn clamp_paragraphs(markup: &str, max: usize) -> (String, usize) {
+    let max = max.max(1);
+    let count = markup.split('\n').count();
+    if count <= max {
+        return (markup.to_string(), count);
     }
-    out.push_str(rest);
+    let cut = markup
+        .match_indices('\n')
+        .nth(max - 1)
+        .map(|(index, _)| index)
+        .unwrap_or(markup.len());
+    (body_markup(&format!("{}\u{2026}", &markup[..cut])), max)
+}
+
+struct BodyTag<'a> {
+    name: String,
+    closing: bool,
+    self_closing: bool,
+    attrs: Vec<(&'a str, &'a str)>,
+}
+
+fn sanitize_body(body: &str, keep_tags: bool) -> String {
+    let mut out = String::with_capacity(body.len() + 16);
+    let mut open: Vec<&'static str> = Vec::new();
+    let ends = tag_ends(body.as_bytes());
+    let mut rest = body;
+    while let Some(c) = rest.chars().next() {
+        match c {
+            '<' => {
+                let at = body.len() - rest.len();
+                let end = ends.get(at + 1).copied().flatten().map(|end| end - at);
+                if let Some((tag, len)) = parse_body_tag(rest, end) {
+                    apply_body_tag(&tag, keep_tags, &mut out, &mut open);
+                    rest = &rest[len..];
+                    continue;
+                }
+                out.push_str("&lt;");
+            }
+            '>' => out.push_str("&gt;"),
+            '&' => {
+                if let Some(len) = entity_len(rest) {
+                    out.push_str(&rest[..len]);
+                    rest = &rest[len..];
+                    continue;
+                }
+                out.push_str("&amp;");
+            }
+            '\r' => {
+                if !rest[1..].starts_with('\n') {
+                    out.push('\n');
+                }
+            }
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() || is_xml_nonchar(c) => {}
+            c => out.push(c),
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    while let Some(name) = open.pop() {
+        push_close(&mut out, name);
+    }
     out
 }
 
-fn is_image_tag(tag: &str) -> bool {
-    let bytes = tag.as_bytes();
-    if bytes.first() != Some(&b'<') {
-        return false;
+fn apply_body_tag(
+    tag: &BodyTag<'_>,
+    keep_tags: bool,
+    out: &mut String,
+    open: &mut Vec<&'static str>,
+) {
+    if tag.name == "br" {
+        if !tag.closing {
+            out.push('\n');
+        }
+        return;
     }
-    let mut index = 1;
-    while index < bytes.len() && !bytes[index].is_ascii_alphanumeric() {
-        index += 1;
+    if !keep_tags {
+        return;
     }
-    let start = index;
-    while index < bytes.len() && bytes[index].is_ascii_alphanumeric() {
-        index += 1;
+    let Some(name) = BODY_TAGS.iter().copied().find(|known| *known == tag.name) else {
+        return;
+    };
+    if tag.closing {
+        if let Some(depth) = open.iter().rposition(|open_name| *open_name == name) {
+            while open.len() > depth {
+                if let Some(inner) = open.pop() {
+                    push_close(out, inner);
+                }
+            }
+        }
+        return;
     }
-    bytes[start..index].eq_ignore_ascii_case(b"img")
+    if tag.self_closing || open.len() >= MAX_TAG_DEPTH {
+        return;
+    }
+    match name {
+        "a" => out.push_str("<u>"),
+        "span" => {
+            out.push_str("<span");
+            for (key, value) in &tag.attrs {
+                let key = key.to_ascii_lowercase();
+                if SPAN_ATTRS.contains(&key.as_str()) {
+                    out.push(' ');
+                    out.push_str(&key);
+                    out.push_str("=\"");
+                    out.push_str(&escape_attr(value));
+                    out.push('"');
+                }
+            }
+            out.push('>');
+        }
+        _ => {
+            out.push('<');
+            out.push_str(name);
+            out.push('>');
+        }
+    }
+    open.push(name);
 }
 
-pub fn prepare_body(body: &str) -> String {
-    let stripped = strip_image_tags(body);
-    stripped
-        .replace("<br/>", "\n")
-        .replace("<br />", "\n")
-        .replace("<br>", "\n")
+fn push_close(out: &mut String, name: &str) {
+    out.push_str("</");
+    out.push_str(if name == "a" { "u" } else { name });
+    out.push('>');
+}
+
+/// A tag at the start of `text` and its byte length. Anything that is not
+/// a well-formed tag (`a < b`, `<3`, an unclosed `<b`) is `None` and is
+/// shown as text.
+///
+/// `end` is where the tag's `>` sits, from [`tag_ends`].
+fn parse_body_tag(text: &str, end: Option<usize>) -> Option<(BodyTag<'_>, usize)> {
+    let end = end?;
+    let mut inner = &text[1..end];
+    let closing = inner.starts_with('/');
+    if closing {
+        inner = &inner[1..];
+    }
+    let self_closing = inner.ends_with('/');
+    if self_closing {
+        inner = &inner[..inner.len() - 1];
+    }
+    let name_len = inner
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric())
+        .count();
+    if name_len == 0 || !inner.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let name = inner[..name_len].to_ascii_lowercase();
+    let attrs = parse_body_attrs(&inner[name_len..])?;
+    if closing && !attrs.is_empty() {
+        return None;
+    }
+    Some((
+        BodyTag {
+            name,
+            closing,
+            self_closing,
+            attrs,
+        },
+        end + 1,
+    ))
+}
+
+fn parse_body_attrs(mut text: &str) -> Option<Vec<(&str, &str)>> {
+    let mut attrs = Vec::new();
+    loop {
+        let trimmed = text.trim_start();
+        if trimmed.is_empty() {
+            return Some(attrs);
+        }
+        if trimmed.len() == text.len() {
+            // An attribute must be separated from the name or the last value.
+            return None;
+        }
+        let key_len = trimmed
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':'))
+            .count();
+        if key_len == 0 {
+            return None;
+        }
+        let key = &trimmed[..key_len];
+        let after = trimmed[key_len..]
+            .trim_start()
+            .strip_prefix('=')?
+            .trim_start();
+        let (value, consumed) = match after.as_bytes().first() {
+            Some(&q @ (b'"' | b'\'')) => {
+                let close = after[1..].find(q as char)? + 1;
+                (&after[1..close], close + 1)
+            }
+            Some(_) => {
+                let len = after
+                    .find(|c: char| c.is_whitespace())
+                    .unwrap_or(after.len());
+                (&after[..len], len)
+            }
+            None => return None,
+        };
+        attrs.push((key, value));
+        text = &after[consumed..];
+    }
+}
+
+/// For each byte offset, where a tag scan that starts there outside quotes
+/// finds its closing `>`: a quote skips to its partner, and an unquoted `<`
+/// or the end of the text means no tag. A tag opened at `i` ends at
+/// `ends[i + 1]`. Built right to left in one pass, so a body full of
+/// unclosed `<"` costs linear time instead of a rescan per `<`.
+fn tag_ends(bytes: &[u8]) -> Vec<Option<usize>> {
+    let mut ends = vec![None; bytes.len() + 1];
+    let mut next_double: Option<usize> = None;
+    let mut next_single: Option<usize> = None;
+    for index in (0..bytes.len()).rev() {
+        ends[index] = match bytes[index] {
+            b'>' => Some(index),
+            b'<' => None,
+            b'"' => next_double.and_then(|close| ends[close + 1]),
+            b'\'' => next_single.and_then(|close| ends[close + 1]),
+            _ => ends[index + 1],
+        };
+        match bytes[index] {
+            b'"' => next_double = Some(index),
+            b'\'' => next_single = Some(index),
+            _ => {}
+        }
+    }
+    ends
+}
+
+/// U+FFFE and U+FFFF are not XML characters; GMarkup refuses them, which
+/// would blank the card.
+fn is_xml_nonchar(c: char) -> bool {
+    matches!(c, '\u{FFFE}' | '\u{FFFF}')
+}
+
+/// Longest entity looked at: `&`, up to 11 name bytes, `;`. A bare `&`
+/// therefore looks ahead a bounded distance, not to the end of the body.
+const MAX_ENTITY_LEN: usize = 13;
+
+/// Byte length of a markup entity at the start of `text`, when it is one
+/// GMarkup accepts and it names a printable character.
+fn entity_len(text: &str) -> Option<usize> {
+    let semi = text
+        .bytes()
+        .take(MAX_ENTITY_LEN)
+        .skip(1)
+        .position(|byte| byte == b';')?
+        + 1;
+    let name = &text[1..semi];
+    let ok = match name {
+        "amp" | "lt" | "gt" | "quot" | "apos" => true,
+        _ => {
+            let code =
+                if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16).ok()
+                } else if let Some(dec) = name.strip_prefix('#') {
+                    dec.parse::<u32>().ok()
+                } else {
+                    None
+                };
+            code.and_then(char::from_u32)
+                .is_some_and(|c| (!c.is_control() || c == '\n' || c == '\t') && !is_xml_nonchar(c))
+        }
+    };
+    ok.then_some(semi + 1)
+}
+
+fn escape_attr(value: &str) -> String {
+    let decoded = value
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    let mut out = String::with_capacity(decoded.len());
+    for c in decoded.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Largest `image-data` side accepted, in pixels.
@@ -647,16 +931,140 @@ mod tests {
         );
     }
 
+    fn parses(markup: &str) -> bool {
+        gtk4::pango::parse_markup(markup, '\0').is_ok()
+    }
+
     #[test]
-    fn image_tag_strip_does_not_manufacture_a_tag() {
-        let hostile = "<im<img src=\"http://a/decoy.png\">g src=\"http://a/beacon.png\">";
-        // The inner match stays inside the outer tag, so nothing new is spliced together.
-        assert_eq!(strip_image_tags(hostile), hostile);
+    fn body_markup_keeps_bold_italic_and_underline() {
+        let out = body_markup("<b>bold</b> <i>it</i> <U>under</U>");
+        assert_eq!(out, "<b>bold</b> <i>it</i> <u>under</u>");
+        assert!(parses(&out));
+    }
+
+    #[test]
+    fn body_markup_turns_links_into_underlined_text() {
+        let out = body_markup("see <a href='https://example.com'>example</a> and <b>bold</b>");
+        assert_eq!(out, "see <u>example</u> and <b>bold</b>");
+        let out = body_markup("<a href=\"https://x.test/?a=1&amp;b=2\">x</a>");
+        assert_eq!(out, "<u>x</u>");
+        assert!(parses(&out));
+    }
+
+    #[test]
+    fn body_markup_closes_broken_and_crossed_tags() {
+        assert_eq!(body_markup("<b>bold"), "<b>bold</b>");
+        assert_eq!(body_markup("x</i>y"), "xy");
+        assert_eq!(body_markup("<b><i>x</b>y</i>"), "<b><i>x</i></b>y");
+        assert_eq!(body_markup("<b"), "&lt;b");
+        for hostile in ["<b><i>x</b>y</i>", "<u><b>", "</span></a>", "<b/>x"] {
+            assert!(parses(&body_markup(hostile)), "{hostile}");
+        }
+    }
+
+    #[test]
+    fn body_markup_drops_unknown_tags_and_images() {
         assert_eq!(
-            strip_image_tags("hello <img src=\"http://x\"> there"),
+            body_markup("<script>alert(1)</script><blink>x</blink>"),
+            "alert(1)x"
+        );
+        assert_eq!(
+            body_markup("hello <img src=\"http://x\"> there"),
             "hello  there"
         );
-        assert_eq!(strip_image_tags("<b>bold</b>"), "<b>bold</b>");
+        let hostile = "<im<img src=\"http://a/decoy.png\">g src=\"http://a/beacon.png\">";
+        let out = body_markup(hostile);
+        assert!(!out.contains("<im"));
+        assert!(parses(&out));
+    }
+
+    #[test]
+    fn body_markup_escapes_bare_ampersands_and_angles() {
+        assert_eq!(
+            body_markup("Tom & Jerry &amp; co &lt;3 &#38; &#x26; &bogus; &#0;"),
+            "Tom &amp; Jerry &amp; co &lt;3 &#38; &#x26; &amp;bogus; &amp;#0;"
+        );
+        assert_eq!(body_markup("a < b > c"), "a &lt; b &gt; c");
+        assert_eq!(body_markup("x <3"), "x &lt;3");
+        assert_eq!(body_markup("if a<b and c>d"), "if a&lt;b and c&gt;d");
+        for text in ["&", "&amp;", "<", "a & b < c", "&#xZZ;"] {
+            assert!(parses(&body_markup(text)), "{text}");
+        }
+    }
+
+    #[test]
+    fn body_markup_turns_breaks_into_newlines() {
+        assert_eq!(
+            body_markup("one<br>two<br/>three<br />four\r\nfive"),
+            "one\ntwo\nthree\nfour\nfive"
+        );
+    }
+
+    #[test]
+    fn body_markup_keeps_only_color_and_style_on_span() {
+        let out = body_markup(
+            "<span foreground=\"red\" size=\"99999\" font=\"Sans 200\" weight='bold'>x</span>",
+        );
+        assert_eq!(out, "<span foreground=\"red\" weight=\"bold\">x</span>");
+        let out = body_markup("<span color=\"&quot;><b>\">x</span>");
+        assert_eq!(out, "<span color=\"&quot;&gt;&lt;b&gt;\">x</span>");
+    }
+
+    #[test]
+    fn body_markup_plain_has_no_tags() {
+        let out = body_markup_plain("<b>bold</b> & <a href=\"x\">link</a><br>next");
+        assert_eq!(out, "bold &amp; link\nnext");
+        assert!(parses(&out));
+    }
+
+    #[test]
+    fn clamp_paragraphs_keeps_the_first_lines_balanced() {
+        let body = body_markup("<b>one\ntwo</b>\nthree\nfour");
+        assert_eq!(
+            clamp_paragraphs(&body, 3),
+            ("<b>one\ntwo</b>\nthree\u{2026}".into(), 3)
+        );
+        assert_eq!(clamp_paragraphs(&body, 1), ("<b>one\u{2026}</b>".into(), 1));
+        assert_eq!(clamp_paragraphs("short", 3), ("short".into(), 1));
+        assert_eq!(clamp_paragraphs("a\nb", 2), ("a\nb".into(), 2));
+        assert!(parses(&clamp_paragraphs(&body, 1).0));
+    }
+
+    #[test]
+    fn body_markup_escapes_xml_nonchar_entities() {
+        for entity in ["&#xFFFE;", "&#x0FFFE;", "&#065534;", "&#xFFFF;", "&#65535;"] {
+            let out = body_markup(&format!("a{entity}b"));
+            assert_eq!(out, format!("a&amp;{}b", &entity[1..]));
+            assert!(parses(&out), "{entity}");
+        }
+        assert_eq!(body_markup("&#xFFFD;"), "&#xFFFD;");
+        assert_eq!(body_markup("a\u{FFFE}b\u{FFFF}c"), "abc");
+    }
+
+    #[test]
+    fn body_markup_scans_hostile_bodies_in_linear_time() {
+        let started = std::time::Instant::now();
+        for body in [
+            format!("head {} tail", "<\"".repeat(200_000)),
+            format!("head {} tail", "&".repeat(400_000)),
+            format!("head {} tail", "<a b='".repeat(100_000)),
+        ] {
+            let out = body_markup(&body);
+            assert!(out.starts_with("head "));
+            assert!(out.ends_with(" tail"));
+            assert!(parses(&out));
+        }
+        assert_eq!(body_markup("<\"<b>x</b>"), "&lt;\"<b>x</b>");
+        assert_eq!(body_markup("<a href=\"x>y\">z</a>"), "<u>z</u>");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn body_markup_caps_nesting() {
+        let deep = "<b>".repeat(100) + "x";
+        let out = body_markup(&deep);
+        assert_eq!(out.matches("<b>").count(), MAX_TAG_DEPTH);
+        assert!(parses(&out));
     }
 
     #[test]

@@ -29,6 +29,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 const PANEL_WIDTH: i32 = 380;
 const OPEN_MS: u64 = 200;
 const CLOSE_MS: u64 = 140;
+/// Body lines on a history row.
+const HISTORY_BODY_LINES: i32 = 2;
 
 #[derive(Debug)]
 pub(crate) enum PanelCall {
@@ -103,6 +105,7 @@ pub(crate) struct Panel {
     target_open: bool,
     motion: Option<PanelMotion>,
     motion_enabled: bool,
+    revealer: gtk::Revealer,
 }
 
 pub(crate) fn spawn_panel_client(
@@ -251,6 +254,9 @@ impl Panel {
             .default_width(PANEL_WIDTH)
             .build();
         window.add_css_class("panel-window");
+        if !motion {
+            window.add_css_class("no-motion");
+        }
         window.set_width_request(PANEL_WIDTH);
 
         if gtk4_layer_shell::is_supported() {
@@ -286,6 +292,8 @@ impl Panel {
         dnd_label.set_valign(Align::Center);
         let dnd_switch = gtk::Switch::new();
         dnd_switch.add_css_class("dnd-switch");
+        dnd_switch.set_tooltip_text(Some("Do not disturb"));
+        dnd_switch.update_property(&[gtk::accessible::Property::Label("Do not disturb")]);
         dnd_switch.set_valign(Align::Center);
         dnd_switch.set_halign(Align::Start);
         let spacer = gtk::Box::new(Orientation::Horizontal, 0);
@@ -377,7 +385,11 @@ impl Panel {
         rules_scroll.set_max_content_height(220);
         rules_scroll.set_child(Some(&rules_box));
         let revealer = gtk::Revealer::new();
-        revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+        revealer.set_transition_type(if motion {
+            gtk::RevealerTransitionType::SlideDown
+        } else {
+            gtk::RevealerTransitionType::None
+        });
         revealer.set_transition_duration(150);
         revealer.set_reveal_child(rules_open);
         revealer.set_child(Some(&rules_scroll));
@@ -508,13 +520,27 @@ impl Panel {
             target_open: false,
             motion: None,
             motion_enabled: motion,
+            revealer,
         }
     }
 
     /// Follow the live motion switch. A slide already running finishes;
     /// the next one jumps when the switch is off.
     pub(crate) fn set_motion(&mut self, motion: bool) {
+        if self.motion_enabled == motion {
+            return;
+        }
         self.motion_enabled = motion;
+        self.revealer.set_transition_type(if motion {
+            gtk::RevealerTransitionType::SlideDown
+        } else {
+            gtk::RevealerTransitionType::None
+        });
+        if motion {
+            self.window.remove_css_class("no-motion");
+        } else {
+            self.window.add_css_class("no-motion");
+        }
     }
 
     pub(crate) fn apply_insets(&self, insets: Insets) {
@@ -596,7 +622,7 @@ impl Panel {
             if row.time.text().as_str() != next {
                 row.time.set_text(&next);
             }
-            let over = ui::pointer_over(&row.root);
+            let over = ui::pointer_over(&row.root) || ui::focus_inside(&row.root);
             if over == row.hovered {
                 continue;
             }
@@ -764,7 +790,7 @@ impl Panel {
             group_box.add_css_class("history-group");
             group_box.append(&header);
             for entry in &group.entries {
-                let row = history_card(entry, &self.calls);
+                let row = history_card(entry, &self.calls, self.motion_enabled);
                 group_box.append(&row.root);
                 self.rows.push(row);
             }
@@ -872,11 +898,14 @@ fn header_widgets(pinned: bool) -> (gtk::Box, gtk::Label, gtk::Label, gtk::Label
     glyph.set_valign(Align::Center);
     let name = gtk::Label::new(None);
     name.add_css_class("app");
-    name.set_halign(Align::Start);
+    // Fill, not Start: a Start label is allocated exactly its natural
+    // width, and with ellipsize on "VENMO" drew as "VENM…". Filling the
+    // hexpand slot keeps it whole; only a name wider than the row
+    // ellipsizes.
+    name.set_halign(Align::Fill);
     name.set_hexpand(true);
     name.set_xalign(0.0);
-    // No ellipsize. With it on, GTK sizes the label to the ellipsis and
-    // "VENMO" draws as "VENM…", the same bug the card app line avoids.
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
     let count = gtk::Label::new(None);
     count.add_css_class("group-count");
     count.set_valign(Align::Center);
@@ -889,13 +918,38 @@ fn header_widgets(pinned: bool) -> (gtk::Box, gtk::Label, gtk::Label, gtk::Label
 fn history_card(
     entry: &crate::history::HistoryEntry,
     calls: &UnboundedSender<PanelCall>,
+    motion: bool,
 ) -> HistoryRow {
-    let root = gtk::Box::new(Orientation::Vertical, 0);
+    let root = gtk::Box::builder()
+        .orientation(Orientation::Vertical)
+        .accessible_role(gtk::AccessibleRole::Group)
+        .focusable(true)
+        .build();
     root.add_css_class("history-card");
     if entry.urgency == "critical" {
         root.add_css_class("critical");
     }
     root.set_hexpand(true);
+    let app = display_app(&entry.app_name);
+    let name = if entry.summary.is_empty() {
+        app.clone()
+    } else {
+        format!("{app}: {}", entry.summary)
+    };
+    // Dismissed means closed by hand, or suppressed by mute or do not
+    // disturb (stored already dismissed), rather than left to expire.
+    // Dimmed, and said in the tooltip.
+    let status = if entry.dismissed {
+        root.add_css_class("dismissed");
+        root.set_tooltip_text(Some("Dismissed (closed, muted, or do not disturb)"));
+        "Dismissed (closed, muted, or do not disturb). "
+    } else {
+        ""
+    };
+    root.update_property(&[
+        gtk::accessible::Property::Label(&name),
+        gtk::accessible::Property::Description(&format!("{status}{}", ui::body_text(&entry.body))),
+    ]);
 
     let content = gtk::Box::new(Orientation::Vertical, 0);
     content.add_css_class("history-content");
@@ -912,10 +966,7 @@ fn history_card(
     time.set_valign(Align::Center);
     time.set_halign(Align::End);
 
-    let close = gtk::Button::with_label("×");
-    close.add_css_class("close");
-    close.set_valign(Align::Center);
-    close.set_halign(Align::End);
+    let close = ui::close_button("Remove", "Remove from history");
     close.set_can_target(false);
     let calls_close = calls.clone();
     let close_id = entry.id;
@@ -923,25 +974,15 @@ fn history_card(
         let _ = calls_close.send(PanelCall::RemoveHistory(close_id));
     });
 
-    let corner = gtk::Stack::new();
-    corner.add_css_class("corner");
-    corner.set_transition_type(gtk::StackTransitionType::Crossfade);
-    corner.set_transition_duration(150);
-    corner.set_hhomogeneous(false);
-    corner.set_vhomogeneous(false);
-    corner.set_halign(Align::End);
-    corner.set_valign(Align::Center);
-    corner.add_named(&time, Some("time"));
-    corner.add_named(&close, Some("close"));
-    corner.set_visible_child_name("time");
+    let corner = ui::corner_stack(&time, &close, motion);
 
     title_row.append(&title);
     title_row.append(&corner);
 
     let body = gtk::Label::new(None);
     body.add_css_class("body");
-    ui::clamp_lines(&body, 2);
-    ui::set_body(&body, &entry.body);
+    ui::clamp_lines(&body, HISTORY_BODY_LINES);
+    ui::set_body(&body, &entry.body, HISTORY_BODY_LINES);
     body.set_visible(!entry.body.is_empty());
 
     content.append(&title_row);
@@ -963,6 +1004,23 @@ fn history_card(
         let _ = calls_click.send(PanelCall::InvokeHistory(click_id));
     });
     root.add_controller(click);
+
+    // Enter or Space does what a click does; Delete does what × does.
+    let calls_key = calls.clone();
+    let key_id = entry.id;
+    let key = gtk::EventControllerKey::new();
+    key.connect_key_pressed(move |_, keyval, _, _| match keyval {
+        gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space => {
+            let _ = calls_key.send(PanelCall::InvokeHistory(key_id));
+            Propagation::Stop
+        }
+        gdk::Key::Delete => {
+            let _ = calls_key.send(PanelCall::RemoveHistory(key_id));
+            Propagation::Stop
+        }
+        _ => Propagation::Proceed,
+    });
+    root.add_controller(key);
 
     HistoryRow {
         root,
@@ -987,18 +1045,22 @@ fn rule_row(
     name.set_xalign(0.0);
     name.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
+    let app = display_app(&row.app_name);
     let mute = gtk::Switch::new();
+    labelled(&mute, &format!("Mute {app}"));
     mute.set_active(row.muted);
     mute.set_valign(Align::Center);
     mute.set_halign(Align::Center);
 
     let timeout = gtk::DropDown::from_strings(&["default", "5s", "10s", "sticky"]);
     timeout.add_css_class("timeout");
+    labelled(&timeout, &format!("Timeout for {app}"));
     timeout.set_selected(row.timeout.index());
     timeout.set_valign(Align::Center);
     timeout.set_halign(Align::Center);
 
     let bypass = gtk::Switch::new();
+    labelled(&bypass, &format!("{app} bypasses do not disturb"));
     bypass.set_active(row.bypass_dnd);
     bypass.set_valign(Align::Center);
     bypass.set_halign(Align::Center);
@@ -1008,7 +1070,13 @@ fn rule_row(
     root
 }
 
-/// Shared widths so MUTE, TIMEOUT, and DND sit under those header words.
+/// Tooltip and screen-reader name for a control with no text of its own.
+fn labelled(widget: &(impl IsA<gtk::Widget> + IsA<gtk::Accessible>), text: &str) {
+    widget.set_tooltip_text(Some(text));
+    widget.update_property(&[gtk::accessible::Property::Label(text)]);
+}
+
+/// Shared widths so MUTE, TIMEOUT, and BYPASS sit under those header words.
 struct RuleColumns {
     mute: gtk::SizeGroup,
     timeout: gtk::SizeGroup,
@@ -1029,7 +1097,10 @@ fn rules_header(columns: &RuleColumns) -> gtk::Box {
     let app = column_title("APP", Align::Start, true);
     let mute = column_title("MUTE", Align::Center, false);
     let timeout = column_title("TIMEOUT", Align::Center, false);
-    let dnd = column_title("DND", Align::Center, false);
+    // The column holds the per-app "bypass do not disturb" switch, not do
+    // not disturb itself; the header switch is that.
+    let dnd = column_title("BYPASS", Align::Center, false);
+    labelled(&dnd, "Show this app's cards while do not disturb is on");
     rule_line(&app, &mute, &timeout, &dnd, columns)
 }
 
