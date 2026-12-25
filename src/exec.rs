@@ -77,13 +77,33 @@ pub fn check(argv: &[String], allowlist: &[String]) -> Result<PathBuf, Rejected>
 pub type Launcher = std::sync::Arc<dyn Fn(&Path, &[String]) + Send + Sync>;
 
 pub fn spawn(program: &Path, args: &[String]) {
-    match std::process::Command::new(program).args(args).spawn() {
+    match spawn_reaped(program, args) {
         Ok(_) => eprintln!("den-den-mushi: ran {}", program.display()),
         Err(error) => eprintln!(
             "den-den-mushi: could not run {}: {error}",
             program.display()
         ),
     }
+}
+
+/// Start `program` and wait for it on a thread of its own, so an exited
+/// child is reaped instead of staying a zombie for the life of the daemon.
+/// Returns the child's pid.
+fn spawn_reaped(program: &Path, args: &[String]) -> std::io::Result<u32> {
+    let mut child = std::process::Command::new(program).args(args).spawn()?;
+    let pid = child.id();
+    let reaper = std::thread::Builder::new()
+        .name("den-den-mushi-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(error) = reaper {
+        eprintln!(
+            "den-den-mushi: could not wait for {}: {error}",
+            program.display()
+        );
+    }
+    Ok(pid)
 }
 
 /// Startup log line, so a typo in the allowlist is visible.
@@ -277,5 +297,21 @@ pub(crate) mod tests {
         let lines = describe(&["rel".into(), "/definitely/not/here".into()]);
         assert!(lines[0].contains("not an absolute path"));
         assert!(lines[1].contains("does not exist"));
+    }
+
+    #[test]
+    fn exec_children_are_reaped() {
+        let pid = spawn_reaped(Path::new("/bin/true"), &[]).expect("spawn true");
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // A zombie keeps its /proc entry until the parent waits for it.
+        while proc_dir.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child {pid} was not reaped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(spawn_reaped(Path::new("/nonexistent/den-den-mushi-test"), &[]).is_err());
     }
 }

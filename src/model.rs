@@ -189,23 +189,85 @@ pub fn display_app(name: &str) -> String {
     }
 }
 
+/// Action buttons kept per notification, not counting `default`.
+pub const MAX_ACTIONS: usize = 8;
+/// A longer action key is dropped, not cut: a cut key would come back in
+/// `ActionInvoked` as a key the client never sent.
+pub const MAX_ACTION_KEY_BYTES: usize = 256;
+/// Button labels are cut to this many characters.
+pub const MAX_ACTION_LABEL_CHARS: usize = 64;
+/// Key/label pairs read from the flat list. The rest is ignored.
+pub const MAX_ACTION_PAIRS_SCANNED: usize = 64;
+/// A glyph is one icon, maybe a short emoji sequence. Longer hints are cut.
+pub const MAX_GLYPH_BYTES: usize = 32;
+
+/// The longest prefix of `text` that fits in `max` bytes and ends on a
+/// character boundary.
+pub fn truncate_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The first `max` characters of `text`.
+pub fn truncate_chars(text: &str, max: usize) -> &str {
+    match text.char_indices().nth(max) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
+}
+
+/// The glyph cap shared by the bus, history, and the card.
+pub fn cap_glyph(text: &str) -> &str {
+    truncate_bytes(text, MAX_GLYPH_BYTES)
+}
+
+/// A key/label pair within the caps: the key whole, the label cut.
+/// `None` for an empty or oversized key.
+pub fn bound_action(key: &str, label: &str) -> Option<(String, String)> {
+    if key.is_empty() || key.len() > MAX_ACTION_KEY_BYTES {
+        return None;
+    }
+    Some((
+        key.to_string(),
+        truncate_chars(label, MAX_ACTION_LABEL_CHARS).to_string(),
+    ))
+}
+
 /// Freedesktop actions arrive as a flat list of key, label, key, label.
 /// The `default` key is the left-click action and is not drawn as a button.
+/// At most [`MAX_ACTIONS`] buttons are kept, from the first
+/// [`MAX_ACTION_PAIRS_SCANNED`] pairs.
 pub fn pair_actions(actions: &[String]) -> (Vec<(String, String)>, bool) {
     let mut pairs = Vec::new();
     let mut has_default = false;
-    let mut index = 0;
-    while index + 1 < actions.len() {
-        let key = actions[index].clone();
-        let label = actions[index + 1].clone();
+    for pair in actions.chunks_exact(2).take(MAX_ACTION_PAIRS_SCANNED) {
+        let (key, label) = (&pair[0], &pair[1]);
         if key == "default" {
             has_default = true;
-        } else if !key.is_empty() && !label.is_empty() {
-            pairs.push((key, label));
+        } else if label.is_empty() || pairs.len() >= MAX_ACTIONS {
+            continue;
+        } else if let Some(bounded) = bound_action(key, label) {
+            pairs.push(bounded);
         }
-        index += 2;
     }
     (pairs, has_default)
+}
+
+/// Countdown left after `elapsed_ms` of monotonic time. A negative or
+/// non-finite step drains nothing, and the result is never negative.
+pub fn drain_countdown(remaining_ms: f64, elapsed_ms: f64) -> f64 {
+    let step = if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
+        elapsed_ms
+    } else {
+        0.0
+    };
+    (remaining_ms - step).max(0.0)
 }
 
 pub fn glyph_for(
@@ -216,7 +278,7 @@ pub fn glyph_for(
     hint: Option<&str>,
 ) -> String {
     if let Some(hint) = hint.map(str::trim).filter(|hint| !hint.is_empty()) {
-        return hint.to_string();
+        return cap_glyph(hint).to_string();
     }
     if battery {
         return GLYPH_BATTERY.to_string();
@@ -610,7 +672,34 @@ fn escape_attr(value: &str) -> String {
     out
 }
 
+/// Largest `image-data` side accepted, in pixels.
+pub const MAX_IMAGE_DATA_SIDE: i32 = 512;
+/// Largest `image-data` pixel buffer accepted, padding included. Checked
+/// before anything is decoded or copied.
+pub const MAX_IMAGE_DATA_BYTES: usize = 2 * 1024 * 1024;
+/// Longest side of an icon handed to the card, from `image-data` or a file.
+pub const ICON_MAX_PX: i32 = 128;
+
+/// `width` x `height` scaled to fit `max` on its longest side, aspect
+/// kept. Sizes that already fit are returned as they are. Both sides must
+/// be positive.
+pub fn fit_within(width: i32, height: i32, max: i32) -> (i32, i32) {
+    let longest = width.max(height);
+    if longest <= max {
+        return (width, height);
+    }
+    let scale = |side: i32| ((i64::from(side) * i64::from(max)) / i64::from(longest)).max(1) as i32;
+    (scale(width), scale(height))
+}
+
 /// image-data is `(width, height, rowstride, has_alpha, bits, channels, bytes)`.
+///
+/// Only 8-bit RGB (3 channels, no alpha) and RGBA (4 channels, alpha) up to
+/// [`MAX_IMAGE_DATA_SIDE`] are accepted, from at most
+/// [`MAX_IMAGE_DATA_BYTES`]. The result is sampled straight from `data`
+/// (nearest neighbour) into an RGBA icon no larger than [`ICON_MAX_PX`], so
+/// no full-size copy is ever made. The last row may end at its last pixel,
+/// as GdkPixbuf sends it.
 pub fn decode_image_data(
     width: i32,
     height: i32,
@@ -620,40 +709,45 @@ pub fn decode_image_data(
     channels: i32,
     data: &[u8],
 ) -> Option<IconSource> {
-    if width <= 0 || height <= 0 || width > 2048 || height > 2048 {
+    if width <= 0
+        || height <= 0
+        || width > MAX_IMAGE_DATA_SIDE
+        || height > MAX_IMAGE_DATA_SIDE
+        || bits != 8
+        || data.len() > MAX_IMAGE_DATA_BYTES
+    {
         return None;
     }
-    if bits != 8 || rowstride <= 0 {
+    let channels = match (has_alpha, channels) {
+        (true, 4) => 4,
+        (false, 3) => 3,
+        _ => return None,
+    };
+    let (w, h) = (width as usize, height as usize);
+    let row_bytes = w * channels;
+    let stride = usize::try_from(rowstride).ok()?;
+    if stride < row_bytes {
         return None;
     }
-    let channels = if has_alpha { 4 } else { channels };
-    if channels != 3 && channels != 4 {
+    let need = stride.checked_mul(h - 1)?.checked_add(row_bytes)?;
+    if data.len() < need {
         return None;
     }
-    let stride = rowstride as usize;
-    let need = stride.saturating_mul(height as usize);
-    if data.len() < need || stride < (width as usize).saturating_mul(channels as usize) {
-        return None;
-    }
-    let mut rgba = Vec::with_capacity((width as usize) * (height as usize) * 4);
-    for row in 0..height as usize {
-        let start = row * stride;
-        for col in 0..width as usize {
-            let pixel = start + col * channels as usize;
-            let red = *data.get(pixel)?;
-            let green = *data.get(pixel + 1)?;
-            let blue = *data.get(pixel + 2)?;
-            let alpha = if channels == 4 {
-                *data.get(pixel + 3)?
-            } else {
-                255
-            };
-            rgba.extend_from_slice(&[red, green, blue, alpha]);
+    let (out_width, out_height) = fit_within(width, height, ICON_MAX_PX);
+    let (out_w, out_h) = (out_width as usize, out_height as usize);
+    let mut rgba = Vec::with_capacity(out_w * out_h * 4);
+    for y in 0..out_h {
+        let row = (y * h / out_h) * stride;
+        for x in 0..out_w {
+            let start = row + (x * w / out_w) * channels;
+            let pixel = &data[start..start + channels];
+            let alpha = if channels == 4 { pixel[3] } else { 255 };
+            rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], alpha]);
         }
     }
     Some(IconSource::Rgba {
-        width,
-        height,
+        width: out_width,
+        height: out_height,
         rgba,
     })
 }
@@ -661,6 +755,71 @@ pub fn decode_image_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncation_keeps_utf8_boundaries() {
+        assert_eq!(truncate_bytes("abc", 8), "abc");
+        // "é" is two bytes; cutting inside it backs off to the boundary.
+        assert_eq!(truncate_bytes("aé", 2), "a");
+        assert_eq!(truncate_bytes("aé", 3), "aé");
+        assert_eq!(truncate_bytes("🔔🔔", 5), "🔔");
+        assert_eq!(truncate_chars("héllo", 2), "hé");
+        assert_eq!(truncate_chars("hé", 5), "hé");
+    }
+
+    #[test]
+    fn actions_are_capped_in_count_key_and_label() {
+        let mut flat = vec!["default".to_string(), "Open".to_string()];
+        for index in 0..(MAX_ACTIONS + 5) {
+            flat.push(format!("k{index}"));
+            flat.push(format!("Label {index}"));
+        }
+        let (pairs, has_default) = pair_actions(&flat);
+        assert!(has_default);
+        assert_eq!(pairs.len(), MAX_ACTIONS);
+        assert_eq!(pairs[0], ("k0".to_string(), "Label 0".to_string()));
+
+        let long_key = "k".repeat(MAX_ACTION_KEY_BYTES + 1);
+        let long_label = "é".repeat(MAX_ACTION_LABEL_CHARS + 10);
+        let (pairs, _) =
+            pair_actions(&[long_key, "Dropped".into(), "ok".into(), long_label.clone()]);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].0, "ok");
+        assert_eq!(pairs[0].1.chars().count(), MAX_ACTION_LABEL_CHARS);
+        assert!(long_label.starts_with(&pairs[0].1));
+    }
+
+    #[test]
+    fn a_default_past_the_scan_window_is_ignored() {
+        let mut flat = Vec::new();
+        for index in 0..MAX_ACTION_PAIRS_SCANNED {
+            flat.push(format!("k{index}"));
+            flat.push(String::new());
+        }
+        flat.push("default".into());
+        flat.push("Open".into());
+        let (pairs, has_default) = pair_actions(&flat);
+        assert!(pairs.is_empty());
+        assert!(!has_default);
+    }
+
+    #[test]
+    fn glyph_hints_are_capped() {
+        let hint = "\u{f009a}".repeat(20);
+        let glyph = glyph_for("app", "", false, Urgency::Normal, Some(&hint));
+        assert!(glyph.len() <= MAX_GLYPH_BYTES);
+        assert!(hint.starts_with(&glyph));
+        assert!(!glyph.is_empty());
+    }
+
+    #[test]
+    fn countdown_drains_by_elapsed_time_only() {
+        assert_eq!(drain_countdown(1_000.0, 250.0), 750.0);
+        assert_eq!(drain_countdown(100.0, 250.0), 0.0);
+        assert_eq!(drain_countdown(100.0, -50.0), 100.0);
+        assert_eq!(drain_countdown(100.0, f64::NAN), 100.0);
+        assert_eq!(drain_countdown(100.0, 0.0), 100.0);
+    }
 
     #[test]
     fn user_dismiss_reason_is_two() {
@@ -931,5 +1090,99 @@ mod tests {
         };
         assert_eq!((width, height), (2, 1));
         assert_eq!(rgba, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+    }
+
+    /// RGBA or RGB test image: red is the column, green the row, blue 7,
+    /// alpha 200. `pad` bytes end every row but the last.
+    fn pattern(width: usize, height: usize, channels: usize, pad: usize) -> Vec<u8> {
+        let stride = width * channels + pad;
+        let mut data = vec![0; stride * (height - 1) + width * channels];
+        for y in 0..height {
+            for x in 0..width {
+                let at = y * stride + x * channels;
+                data[at] = x as u8;
+                data[at + 1] = y as u8;
+                data[at + 2] = 7;
+                if channels == 4 {
+                    data[at + 3] = 200;
+                }
+            }
+        }
+        data
+    }
+
+    fn rgba(icon: Option<IconSource>) -> (i32, i32, Vec<u8>) {
+        match icon {
+            Some(IconSource::Rgba {
+                width,
+                height,
+                rgba,
+            }) => (width, height, rgba),
+            other => panic!("expected rgba, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn image_data_channels_must_match_alpha() {
+        let data = vec![0; 2 * 2 * 5];
+        assert!(decode_image_data(2, 2, 10, true, 8, 5, &data).is_none());
+        assert!(decode_image_data(2, 2, 8, false, 8, 4, &data).is_none());
+        assert!(decode_image_data(2, 2, 6, true, 8, 3, &data).is_none());
+        assert!(decode_image_data(2, 2, 8, true, 16, 4, &data).is_none());
+        assert!(decode_image_data(2, 2, 8, true, 8, 4, &data).is_some());
+        assert!(decode_image_data(2, 2, 6, false, 8, 3, &data).is_some());
+    }
+
+    #[test]
+    fn image_data_over_the_size_caps_is_refused_before_decoding() {
+        let data = vec![0; 16];
+        assert!(
+            decode_image_data(MAX_IMAGE_DATA_SIDE + 1, 1, 4 * 513, true, 8, 4, &data).is_none()
+        );
+        assert!(decode_image_data(1, 2048, 4, true, 8, 4, &data).is_none());
+        assert!(decode_image_data(0, 1, 4, true, 8, 4, &data).is_none());
+        assert!(decode_image_data(1, -1, 4, true, 8, 4, &data).is_none());
+        let huge = vec![0; MAX_IMAGE_DATA_BYTES + 1];
+        assert!(decode_image_data(1, 1, 4, true, 8, 4, &huge).is_none());
+    }
+
+    #[test]
+    fn image_data_needs_a_valid_stride_and_enough_bytes() {
+        let data = pattern(4, 4, 4, 0);
+        assert!(decode_image_data(4, 4, 15, true, 8, 4, &data).is_none());
+        assert!(decode_image_data(4, 4, -16, true, 8, 4, &data).is_none());
+        assert!(decode_image_data(4, 4, 16, true, 8, 4, &data[..data.len() - 1]).is_none());
+        assert!(decode_image_data(4, 4, 20, true, 8, 4, &data).is_none());
+        // A short last row, as GdkPixbuf sends it, is enough.
+        let padded = pattern(4, 4, 4, 4);
+        assert_eq!(padded.len(), 20 * 3 + 16);
+        let (width, height, pixels) = rgba(decode_image_data(4, 4, 20, true, 8, 4, &padded));
+        assert_eq!((width, height), (4, 4));
+        assert_eq!(&pixels[4 * 5..4 * 6], &[1, 1, 7, 200]);
+    }
+
+    #[test]
+    fn image_data_is_downscaled_to_the_icon_size_keeping_aspect() {
+        let data = pattern(256, 128, 4, 0);
+        let (width, height, pixels) = rgba(decode_image_data(256, 128, 1024, true, 8, 4, &data));
+        assert_eq!((width, height), (128, 64));
+        assert_eq!(pixels.len(), 128 * 64 * 4);
+        // Output (x, y) samples input (2x, 2y).
+        let at = (10 * 128 + 33) * 4;
+        assert_eq!(&pixels[at..at + 4], &[66, 20, 7, 200]);
+
+        let data = pattern(512, 512, 3, 2);
+        let (width, height, pixels) = rgba(decode_image_data(512, 512, 1538, false, 8, 3, &data));
+        assert_eq!((width, height), (128, 128));
+        assert_eq!(pixels.len(), 128 * 128 * 4);
+        let at = (127 * 128 + 127) * 4;
+        assert_eq!(
+            &pixels[at..at + 4],
+            &[(508 % 256) as u8, (508 % 256) as u8, 7, 255]
+        );
+
+        assert_eq!(fit_within(64, 32, 128), (64, 32));
+        assert_eq!(fit_within(512, 1, 128), (128, 1));
+        assert_eq!(fit_within(100, 512, 128), (25, 128));
     }
 }

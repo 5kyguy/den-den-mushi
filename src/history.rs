@@ -5,16 +5,42 @@
 //! load. Image pixel data is never stored. An icon is a glyph, a theme icon
 //! name, or a file path.
 
-use crate::model::{IconSource, Note, Urgency};
+use crate::model::{
+    bound_action, cap_glyph, truncate_bytes, IconSource, Note, Urgency, GLYPH_BELL, MAX_ACTIONS,
+    MAX_ACTION_PAIRS_SCANNED,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const FILE_VERSION: u32 = 1;
+
+/// Per-entry caps, in bytes, cut on a character boundary. The bus already
+/// clamps a notification tighter than this; these also bound a hand-edited
+/// or stale file on load.
+const MAX_APP_BYTES: usize = 1024;
+const MAX_SUMMARY_BYTES: usize = 16 * 1024;
+const MAX_BODY_BYTES: usize = 32 * 1024;
+const MAX_URGENCY_BYTES: usize = 16;
+/// Longest icon name or file path kept. A longer one becomes the bell
+/// glyph: a cut path or name would point at something else.
+const MAX_ICON_VALUE_BYTES: usize = 4096;
+/// Budget for the encoded list. Past it the oldest entries are dropped, so
+/// the file and each `History` reply stay bounded at any `history_max`.
+pub const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+/// How long the writer waits for the log to go quiet before saving.
+const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Longest a change waits on disk while notifications keep arriving.
+const SAVE_MAX_DELAY: Duration = Duration::from_secs(2);
+/// How long `flush` waits for the writer.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -53,6 +79,8 @@ pub enum HistoryIconKind {
 #[derive(Debug)]
 pub struct HistoryLog {
     entries: Vec<HistoryEntry>,
+    /// Sum of `encoded_len` over `entries`, kept in step with every change.
+    bytes: usize,
     max: usize,
     persist: bool,
     path: PathBuf,
@@ -85,11 +113,12 @@ impl HistoryLog {
     pub fn load(max: usize, persist: bool, path: PathBuf) -> Self {
         let mut log = Self {
             entries: Vec::new(),
+            bytes: 0,
             max,
             persist,
             path,
         };
-        if !persist {
+        if !persist || log.path.as_os_str().is_empty() {
             return log;
         }
         match read_document(&log.path) {
@@ -143,10 +172,39 @@ impl HistoryLog {
             return self.clear();
         }
         let entry = HistoryEntry::from_note(note, actions, dismissed);
-        self.entries.retain(|existing| existing.id != entry.id);
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|existing| existing.id == entry.id)
+        {
+            let replaced = self.entries.remove(index);
+            self.bytes -= replaced.encoded_len();
+        }
+        self.bytes += entry.encoded_len();
         self.entries.insert(0, entry);
-        self.entries.truncate(self.max);
+        while self.entries.len() > self.max {
+            self.pop_oldest();
+        }
+        self.fit_budget();
         true
+    }
+
+    fn pop_oldest(&mut self) {
+        if let Some(oldest) = self.entries.pop() {
+            self.bytes -= oldest.encoded_len();
+        }
+    }
+
+    fn recount(&mut self) {
+        self.bytes = self.entries.iter().map(HistoryEntry::encoded_len).sum();
+    }
+
+    /// Drop the oldest entries until the encoded list fits
+    /// [`MAX_HISTORY_BYTES`]. The newest entry always stays.
+    fn fit_budget(&mut self) {
+        while self.bytes > MAX_HISTORY_BYTES && self.entries.len() > 1 {
+            self.pop_oldest();
+        }
     }
 
     /// User dismiss (freedesktop reason 2). Expiry and a client close do not.
@@ -164,6 +222,7 @@ impl HistoryLog {
     pub fn remove(&mut self, id: u32) -> bool {
         let before = self.entries.len();
         self.entries.retain(|entry| entry.id != id);
+        self.recount();
         self.entries.len() != before
     }
 
@@ -172,19 +231,24 @@ impl HistoryLog {
             return false;
         }
         self.entries.clear();
+        self.bytes = 0;
         true
     }
 
+    /// Write the file now, on this thread. The daemon saves through
+    /// [`HistoryWriter`] instead, off the bus threads.
     pub fn store(&self) {
-        if !self.persist {
-            return;
+        if let Some((path, bytes)) = self.snapshot() {
+            save_bytes(&path, &bytes);
         }
-        let Some(bytes) = file_bytes(&self.entries) else {
-            return;
-        };
-        if let Err(error) = write_atomic(&self.path, &bytes) {
-            eprintln!("den-den-mushi: could not store history: {error}");
+    }
+
+    /// Path and encoded file, or `None` when nothing should be written.
+    fn snapshot(&self) -> Option<(PathBuf, Vec<u8>)> {
+        if !self.persist || self.path.as_os_str().is_empty() {
+            return None;
         }
+        Some((self.path.clone(), file_bytes(&self.entries)?))
     }
 
     /// Apply a new cap at runtime. Entries past the cap are dropped from
@@ -194,6 +258,7 @@ impl HistoryLog {
         self.max = max;
         let before = self.entries.len();
         self.entries.truncate(max);
+        self.recount();
         before != self.entries.len()
     }
 
@@ -207,19 +272,141 @@ impl HistoryLog {
         was != persist
     }
 
-    /// Drop duplicate ids (keep the newest copy) and anything past the cap.
+    /// Drop duplicate ids (keep the newest copy) and anything past the cap,
+    /// bound each entry, and fit the byte budget.
     fn normalize(&mut self) -> bool {
         let original = self.entries.clone();
         let mut seen = HashSet::new();
         self.entries.retain(|entry| seen.insert(entry.id));
         self.entries.truncate(self.max);
+        for entry in &mut self.entries {
+            entry.bound();
+        }
+        self.recount();
+        self.fit_budget();
         self.entries != original
+    }
+}
+
+fn save_bytes(path: &Path, bytes: &[u8]) {
+    if let Err(error) = crate::fsutil::write_private(path, bytes) {
+        eprintln!("den-den-mushi: could not store history: {error}");
+    }
+}
+
+enum WriterMessage {
+    Dirty,
+    Flush(mpsc::Sender<()>),
+}
+
+/// Saves the history file off the D-Bus threads.
+///
+/// A change only marks the log dirty. The worker waits until the log has
+/// been quiet for [`SAVE_DEBOUNCE`], or [`SAVE_MAX_DELAY`] after the first
+/// change, then encodes the list under the lock and writes it outside the
+/// lock. After startup only this thread writes the file, so saves land in
+/// order. Dropping the writer saves anything pending.
+pub struct HistoryWriter {
+    tx: Mutex<Option<mpsc::Sender<WriterMessage>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl HistoryWriter {
+    pub fn spawn(log: Arc<Mutex<HistoryLog>>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::Builder::new()
+            .name("den-den-mushi-history".into())
+            .spawn(move || write_loop(&log, &rx));
+        let worker = match worker {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                eprintln!("den-den-mushi: history writer did not start ({error})");
+                None
+            }
+        };
+        Self {
+            tx: Mutex::new(worker.as_ref().map(|_| tx)),
+            worker: Mutex::new(worker),
+        }
+    }
+
+    /// The log changed. It reaches disk after the debounce.
+    pub fn mark_dirty(&self) {
+        if let Some(tx) = lock(&self.tx).as_ref() {
+            let _ = tx.send(WriterMessage::Dirty);
+        }
+    }
+
+    /// Block until every change marked so far is on disk, or the timeout.
+    pub fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let sent = lock(&self.tx)
+            .as_ref()
+            .is_some_and(|tx| tx.send(WriterMessage::Flush(ack_tx)).is_ok());
+        if sent {
+            let _ = ack_rx.recv_timeout(FLUSH_TIMEOUT);
+        }
+    }
+}
+
+impl Drop for HistoryWriter {
+    fn drop(&mut self) {
+        drop(lock(&self.tx).take());
+        if let Some(worker) = lock(&self.worker).take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_loop(log: &Mutex<HistoryLog>, rx: &mpsc::Receiver<WriterMessage>) {
+    let save = || {
+        let snapshot = lock(log).snapshot();
+        if let Some((path, bytes)) = snapshot {
+            save_bytes(&path, &bytes);
+        }
+    };
+    let mut dirty_since: Option<Instant> = None;
+    loop {
+        let message = match dirty_since {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(first) => {
+                let left = SAVE_MAX_DELAY.saturating_sub(first.elapsed());
+                rx.recv_timeout(SAVE_DEBOUNCE.min(left))
+            }
+        };
+        match message {
+            Ok(WriterMessage::Dirty) => {
+                dirty_since.get_or_insert_with(Instant::now);
+            }
+            Ok(WriterMessage::Flush(ack)) => {
+                if dirty_since.take().is_some() {
+                    save();
+                }
+                let _ = ack.send(());
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                dirty_since = None;
+                save();
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                if dirty_since.is_some() {
+                    save();
+                }
+                return;
+            }
+        }
     }
 }
 
 impl HistoryEntry {
     fn from_note(note: &Note, actions: &[String], dismissed: bool) -> Self {
-        Self {
+        let mut entry = Self {
             id: note.id,
             app_name: note.app_name.clone(),
             icon: history_icon(note),
@@ -229,8 +416,90 @@ impl HistoryEntry {
             timestamp: note.created_unix,
             actions: history_actions(actions),
             dismissed,
-        }
+        };
+        entry.bound();
+        entry
     }
+
+    /// Apply the per-entry caps. Returns whether anything was cut.
+    fn bound(&mut self) -> bool {
+        let mut changed = cut(&mut self.app_name, MAX_APP_BYTES);
+        changed |= cut(&mut self.summary, MAX_SUMMARY_BYTES);
+        changed |= cut(&mut self.body, MAX_BODY_BYTES);
+        changed |= cut(&mut self.urgency, MAX_URGENCY_BYTES);
+        changed |= self.icon.bound();
+        let before = self.actions.clone();
+        self.actions = before
+            .iter()
+            .take(MAX_ACTION_PAIRS_SCANNED)
+            .filter_map(|action| bound_action(&action.key, &action.label))
+            .take(MAX_ACTIONS + 1)
+            .map(|(key, label)| HistoryAction { key, label })
+            .collect();
+        changed | (self.actions != before)
+    }
+
+    /// Bytes this entry adds to the pretty-printed file, including JSON
+    /// escapes. Close enough to budget by, without encoding it.
+    fn encoded_len(&self) -> usize {
+        const ENTRY_OVERHEAD: usize = 256;
+        const ACTION_OVERHEAD: usize = 64;
+        ENTRY_OVERHEAD
+            + json_len(&self.app_name)
+            + json_len(&self.icon.value)
+            + json_len(&self.summary)
+            + json_len(&self.body)
+            + json_len(&self.urgency)
+            + self
+                .actions
+                .iter()
+                .map(|action| ACTION_OVERHEAD + json_len(&action.key) + json_len(&action.label))
+                .sum::<usize>()
+    }
+}
+
+impl HistoryIcon {
+    fn bound(&mut self) -> bool {
+        let fits = match self.kind {
+            HistoryIconKind::Glyph => {
+                let capped = cap_glyph(&self.value);
+                if capped.len() == self.value.len() {
+                    return false;
+                }
+                self.value = capped.to_string();
+                return true;
+            }
+            HistoryIconKind::IconName | HistoryIconKind::File => {
+                self.value.len() <= MAX_ICON_VALUE_BYTES
+            }
+        };
+        if fits {
+            return false;
+        }
+        self.kind = HistoryIconKind::Glyph;
+        self.value = GLYPH_BELL.to_string();
+        true
+    }
+}
+
+fn cut(text: &mut String, max: usize) -> bool {
+    let end = truncate_bytes(text, max).len();
+    if end == text.len() {
+        return false;
+    }
+    text.truncate(end);
+    true
+}
+
+/// Length of `text` as a JSON string body.
+fn json_len(text: &str) -> usize {
+    text.bytes()
+        .map(|byte| match byte {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        })
+        .sum()
 }
 
 pub fn parse_entries(json: &str) -> Result<Vec<HistoryEntry>, String> {
@@ -267,21 +536,15 @@ pub fn history_icon(note: &Note) -> HistoryIcon {
     }
 }
 
+/// Every kept action, `default` included, under the same caps as the card.
 fn history_actions(actions: &[String]) -> Vec<HistoryAction> {
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index + 1 < actions.len() {
-        let key = &actions[index];
-        let label = &actions[index + 1];
-        if !key.is_empty() {
-            out.push(HistoryAction {
-                key: key.clone(),
-                label: label.clone(),
-            });
-        }
-        index += 2;
-    }
-    out
+    actions
+        .chunks_exact(2)
+        .take(MAX_ACTION_PAIRS_SCANNED)
+        .filter_map(|pair| bound_action(&pair[0], &pair[1]))
+        .take(MAX_ACTIONS + 1)
+        .map(|(key, label)| HistoryAction { key, label })
+        .collect()
 }
 
 fn file_bytes(entries: &[HistoryEntry]) -> Option<Vec<u8>> {
@@ -294,8 +557,20 @@ fn file_bytes(entries: &[HistoryEntry]) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// A history file larger than this is not read.
+const MAX_HISTORY_FILE_BYTES: u64 = 4 * MAX_HISTORY_BYTES as u64;
+
 fn read_document(path: &Path) -> io::Result<Vec<HistoryEntry>> {
-    let text = fs::read_to_string(path)?;
+    let mut text = String::new();
+    fs::File::open(path)?
+        .take(MAX_HISTORY_FILE_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > MAX_HISTORY_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "history file is too large",
+        ));
+    }
     let document: HistoryDocumentOwned = serde_json::from_str(&text)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if document.version != FILE_VERSION {
@@ -307,72 +582,8 @@ fn read_document(path: &Path) -> io::Result<Vec<HistoryEntry>> {
     Ok(document.entries)
 }
 
-/// Write `bytes` by renaming a temp file in the same directory.
-///
-/// Readers see the previous file or the new file. A crash during the write
-/// leaves the previous file in place. The file mode is `0600` and the
-/// directory mode is `0700`.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    prepare_parent(path)?;
-    let tmp = temp_path(path);
-    let write_result = write_temp(&tmp, bytes);
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&tmp);
-        return Err(error);
-    }
-    fs::rename(&tmp, path)?;
-    tighten(path);
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    Ok(())
-}
-
-fn write_temp(tmp: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-fn prepare_parent(path: &Path) -> io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    fs::create_dir_all(parent)?;
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
 fn tighten(path: &Path) {
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-}
-
-fn temp_path(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("history.json");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let tmp_name = format!(".{name}.{}.{nanos}.tmp", std::process::id());
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    }
 }
 
 #[cfg(test)]
@@ -381,6 +592,7 @@ mod tests {
     use crate::model::{IconSource, Note, Urgency, GLYPH_BELL};
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -743,5 +955,160 @@ mod tests {
         log.store();
         let loaded = HistoryLog::load(10, true, path);
         assert!(loaded.entries().is_empty());
+    }
+
+    #[test]
+    fn entries_are_capped_on_utf8_boundaries() {
+        let mut long = note(1, &"é".repeat(MAX_SUMMARY_BYTES));
+        long.app_name = "ü".repeat(MAX_APP_BYTES);
+        long.body = "🔔".repeat(MAX_BODY_BYTES);
+        long.icon = IconSource::IconName("x".repeat(MAX_ICON_VALUE_BYTES + 1));
+        let mut flat = vec!["default".to_string(), "Open".to_string()];
+        flat.push("k".repeat(crate::model::MAX_ACTION_KEY_BYTES + 1));
+        flat.push("Dropped".into());
+        for index in 0..(MAX_ACTIONS + 4) {
+            flat.push(format!("k{index}"));
+            flat.push("ä".repeat(200));
+        }
+        let mut log = HistoryLog::memory(10);
+        assert!(log.record(&long, &flat, false));
+        let entry = &log.entries()[0];
+        assert!(entry.summary.len() <= MAX_SUMMARY_BYTES);
+        assert!(entry.app_name.len() <= MAX_APP_BYTES);
+        assert!(entry.body.len() <= MAX_BODY_BYTES);
+        assert!(long.summary.starts_with(&entry.summary));
+        assert!(long.body.starts_with(&entry.body));
+        assert!(entry.body.chars().all(|c| c == '🔔'));
+        assert_eq!(entry.icon.kind, HistoryIconKind::Glyph);
+        assert_eq!(entry.icon.value, GLYPH_BELL);
+        assert_eq!(entry.actions.len(), MAX_ACTIONS + 1);
+        assert_eq!(entry.actions[0].key, "default");
+        assert!(entry
+            .actions
+            .iter()
+            .all(|action| action.key.len() <= crate::model::MAX_ACTION_KEY_BYTES));
+        assert_eq!(
+            entry.actions[1].label.chars().count(),
+            crate::model::MAX_ACTION_LABEL_CHARS
+        );
+
+        let mut glyph = note(2, "glyph");
+        glyph.icon = IconSource::Glyph("\u{f009a}".repeat(40));
+        log.record(&glyph, &[], false);
+        assert!(log.entries()[0].icon.value.len() <= crate::model::MAX_GLYPH_BYTES);
+    }
+
+    #[test]
+    fn a_loaded_file_is_bounded_and_rewritten() {
+        let scratch = Scratch::new();
+        let path = scratch.path();
+        let document = serde_json::json!({
+            "version": 1,
+            "entries": [{
+                "id": 3,
+                "app_name": "a".repeat(MAX_APP_BYTES * 2),
+                "icon": {"kind": "glyph", "value": "g".repeat(500)},
+                "summary": "s",
+                "body": "b".repeat(MAX_BODY_BYTES * 2),
+                "urgency": "u".repeat(100),
+                "timestamp": 1,
+                "actions": [],
+                "dismissed": false
+            }]
+        });
+        fs::write(&path, document.to_string()).unwrap();
+        let log = HistoryLog::load(10, true, path.clone());
+        let entry = &log.entries()[0];
+        assert_eq!(entry.app_name.len(), MAX_APP_BYTES);
+        assert_eq!(entry.body.len(), MAX_BODY_BYTES);
+        assert_eq!(entry.urgency.len(), MAX_URGENCY_BYTES);
+        assert_eq!(entry.icon.value.len(), crate::model::MAX_GLYPH_BYTES);
+        let reloaded = HistoryLog::load(10, true, path);
+        assert_eq!(reloaded.entries(), log.entries());
+    }
+
+    #[test]
+    fn the_saved_list_fits_the_byte_budget() {
+        let scratch = Scratch::new();
+        let path = scratch.path();
+        let mut log = HistoryLog::load(10_000, true, path.clone());
+        let big = "x".repeat(MAX_BODY_BYTES);
+        let count = (MAX_HISTORY_BYTES / MAX_BODY_BYTES) as u32 + 50;
+        for id in 1..=count {
+            let mut entry = note(id, "big");
+            entry.body = big.clone();
+            log.record(&entry, &[], false);
+        }
+        assert!(log.entries().len() < count as usize);
+        assert_eq!(log.entries()[0].id, count);
+        let total: usize = log.entries().iter().map(HistoryEntry::encoded_len).sum();
+        assert_eq!(total, log.bytes);
+        assert!(total <= MAX_HISTORY_BYTES);
+        log.store();
+        assert!(fs::metadata(&path).unwrap().len() <= MAX_HISTORY_BYTES as u64);
+    }
+
+    #[test]
+    fn encoded_len_is_at_least_the_real_encoding() {
+        let mut entry = note(9, "quote \" and \\ and \u{1}");
+        entry.body = "line\nnext\t\u{0}".into();
+        let mut log = HistoryLog::memory(10);
+        log.record(&entry, &actions(), false);
+        let saved = &log.entries()[0];
+        let real = serde_json::to_vec_pretty(saved).unwrap().len();
+        assert!(
+            saved.encoded_len() >= real,
+            "{} < {real}",
+            saved.encoded_len()
+        );
+    }
+
+    #[test]
+    fn the_writer_saves_after_a_quiet_period_on_flush_and_on_drop() {
+        let scratch = Scratch::new();
+        let path = scratch.path();
+        let log = Arc::new(Mutex::new(HistoryLog::load(10, true, path.clone())));
+        let writer = HistoryWriter::spawn(Arc::clone(&log));
+        let saved_ids = || -> Vec<u32> {
+            let Ok(text) = fs::read_to_string(&path) else {
+                return Vec::new();
+            };
+            let document: HistoryDocumentOwned = serde_json::from_str(&text).unwrap();
+            document.entries.iter().map(|entry| entry.id).collect()
+        };
+
+        log.lock().unwrap().record(&note(1, "one"), &[], false);
+        writer.mark_dirty();
+        assert!(!path.exists(), "saved before the debounce");
+        let deadline = Instant::now() + SAVE_MAX_DELAY + Duration::from_secs(3);
+        while saved_ids() != vec![1] {
+            assert!(Instant::now() < deadline, "debounced save never landed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        log.lock().unwrap().record(&note(2, "two"), &[], false);
+        writer.mark_dirty();
+        writer.flush();
+        assert_eq!(saved_ids(), vec![2, 1]);
+
+        log.lock().unwrap().record(&note(3, "three"), &[], false);
+        writer.mark_dirty();
+        drop(writer);
+        assert_eq!(saved_ids(), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn the_writer_skips_a_log_that_does_not_persist() {
+        let scratch = Scratch::new();
+        let path = scratch.path();
+        let log = Arc::new(Mutex::new(HistoryLog::load(10, false, path.clone())));
+        let writer = HistoryWriter::spawn(Arc::clone(&log));
+        log.lock().unwrap().record(&note(1, "one"), &[], false);
+        writer.mark_dirty();
+        writer.flush();
+        drop(writer);
+        assert!(!path.exists());
     }
 }

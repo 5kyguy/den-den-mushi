@@ -7,7 +7,7 @@
 //! The GTK thread never runs inside a D-Bus method. Notifications cross
 //! to the UI on a channel, and clicks come back the same way.
 
-use crate::history::HistoryLog;
+use crate::history::{HistoryLog, HistoryWriter};
 use crate::model::{
     decode_image_data, expire_ms, glyph_for, is_battery, pair_actions, parse_exec_argv, IconSource,
     Note, Urgency, VisibleCards, REASON_CLOSED, REASON_DISMISSED,
@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use zbus::fdo::RequestNameFlags;
 use zbus::object_server::SignalContext;
-use zbus::zvariant::{OwnedValue, Structure, Value};
+use zbus::zvariant::{OwnedValue, Value};
 use zbus::{interface, Connection, ConnectionBuilder, MatchRule, MessageStream, MessageType};
 
 /// The freedesktop notification server name and object.
@@ -90,7 +90,9 @@ struct Inner {
 /// caller is the CLI, a card click, or a later control dashboard.
 struct Shared {
     inner: Mutex<Inner>,
-    history: Mutex<HistoryLog>,
+    history: Arc<Mutex<HistoryLog>>,
+    /// Saves `history` off the bus threads. Every change goes through it.
+    history_writer: HistoryWriter,
     rules: Mutex<RuleSet>,
     /// `rules.toml`. Empty in tests that do not persist rules.
     /// `config.toml` is never written.
@@ -117,11 +119,10 @@ struct Controller {
     shared: Arc<Shared>,
 }
 
-#[interface(name = "org.freedesktop.Notifications")]
 impl NotificationService {
     // Freedesktop `Notify` has this many arguments; the signature is fixed.
     #[allow(clippy::too_many_arguments)]
-    fn notify(
+    fn deliver(
         &self,
         app_name: &str,
         replaces_id: u32,
@@ -129,9 +130,13 @@ impl NotificationService {
         summary: &str,
         body: &str,
         actions: Vec<String>,
-        hints: HashMap<String, OwnedValue>,
+        hints: Hints,
         expire_timeout: i32,
     ) -> u32 {
+        let Hints {
+            values: hints,
+            image,
+        } = hints;
         let app_name = clamp(app_name, 256);
         let summary = clamp(summary, 4_000);
         let body = clamp(body, 8_000);
@@ -207,7 +212,7 @@ impl NotificationService {
             app_name: stored_app.clone(),
             summary,
             body,
-            icon: icon_from_hints(app_icon, &hints),
+            icon: icon_from_hints(app_icon, image, &hints),
             glyph_fallback: glyph_for(&app_name, "", battery, urgency, glyph_hint.as_deref()),
             actions: action_pairs,
             has_default,
@@ -246,8 +251,68 @@ impl NotificationService {
         if !transient {
             self.shared.remember(&note, &actions, false);
         }
-        let _ = self.shared.ui_tx.send(UiEvent::Upsert(note));
+        let _ = self.shared.ui_tx.send(UiEvent::Upsert(for_display(note)));
         id
+    }
+
+    /// `Notify` with hints as a plain map, for tests. `image-data` in the
+    /// map is not read: that path is covered through [`Hints`] itself.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn notify(
+        &self,
+        app_name: &str,
+        replaces_id: u32,
+        app_icon: &str,
+        summary: &str,
+        body: &str,
+        actions: Vec<String>,
+        hints: HashMap<String, OwnedValue>,
+        expire_timeout: i32,
+    ) -> u32 {
+        let hints = Hints {
+            values: hints,
+            image: None,
+        };
+        self.deliver(
+            app_name,
+            replaces_id,
+            app_icon,
+            summary,
+            body,
+            actions,
+            hints,
+            expire_timeout,
+        )
+    }
+}
+
+#[interface(name = "org.freedesktop.Notifications")]
+impl NotificationService {
+    // Freedesktop `Notify` has this many arguments; the signature is fixed.
+    #[allow(clippy::too_many_arguments)]
+    #[zbus(name = "Notify")]
+    fn notify_bus(
+        &self,
+        app_name: &str,
+        replaces_id: u32,
+        app_icon: &str,
+        summary: &str,
+        body: &str,
+        actions: Vec<String>,
+        hints: Hints,
+        expire_timeout: i32,
+    ) -> u32 {
+        self.deliver(
+            app_name,
+            replaces_id,
+            app_icon,
+            summary,
+            body,
+            actions,
+            hints,
+            expire_timeout,
+        )
     }
 
     fn close_notification(&self, id: u32) {
@@ -395,7 +460,9 @@ impl Controller {
     /// The source is `default`, `config`, or `override`. `namespace` is
     /// not reported: it cannot change at runtime.
     fn settings(&self) -> zbus::fdo::Result<String> {
-        let overlay = crate::settings::load_overlay(&theme::settings_path());
+        let overlay = theme::settings_path()
+            .map(|path| crate::settings::load_overlay(&path))
+            .unwrap_or_default();
         let report = crate::settings::report(&self.shared.config, &overlay);
         serde_json::to_string(&report).map_err(|error| zbus::fdo::Error::Failed(error.to_string()))
     }
@@ -567,13 +634,15 @@ impl Shared {
         signal_tx: tokio::sync::mpsc::UnboundedSender<OutSignal>,
     ) -> Self {
         let next_id = history.next_id_seed();
+        let history = Arc::new(Mutex::new(history));
         Self {
             inner: Mutex::new(Inner {
                 next_id,
                 active: HashMap::new(),
                 order: VisibleCards::default(),
             }),
-            history: Mutex::new(history),
+            history_writer: HistoryWriter::spawn(Arc::clone(&history)),
+            history,
             rules: Mutex::new(rules),
             rules_path,
             dnd,
@@ -601,7 +670,7 @@ impl Shared {
     /// moves no override touches nothing. Returns whether the running
     /// settings changed.
     fn patch_settings(&self, patch: &crate::settings::Patch) -> Result<bool, String> {
-        let path = theme::settings_path();
+        let path = theme::settings_path().ok_or_else(|| theme::no_state_dir().to_string())?;
         let mut overlay = crate::settings::load_overlay(&path);
         if !patch.apply(&mut overlay) {
             return Ok(false);
@@ -642,7 +711,7 @@ impl Shared {
             let trimmed = history.set_max(history_max);
             let turned_on = history.set_persist(history_persist);
             if turned_on || (trimmed && history_persist) {
-                history.store();
+                self.history_writer.mark_dirty();
             }
             trimmed
         };
@@ -768,12 +837,17 @@ impl Shared {
         }
     }
 
+    /// Block until every history change so far is on disk.
+    fn flush_history(&self) {
+        self.history_writer.flush();
+    }
+
     fn remember(&self, note: &Note, actions: &[String], dismissed: bool) {
         let mut history = self.history.lock().expect("history");
         if !history.record(note, actions, dismissed) {
             return;
         }
-        history.store();
+        self.history_writer.mark_dirty();
         let _ = self.signal_tx.send(OutSignal::HistoryChanged);
     }
 
@@ -782,7 +856,7 @@ impl Shared {
         if !history.mark_dismissed(id) {
             return;
         }
-        history.store();
+        self.history_writer.mark_dirty();
         let _ = self.signal_tx.send(OutSignal::HistoryChanged);
     }
 
@@ -791,7 +865,7 @@ impl Shared {
         if !history.clear() {
             return;
         }
-        history.store();
+        self.history_writer.mark_dirty();
         eprintln!("den-den-mushi: history cleared");
         let _ = self.signal_tx.send(OutSignal::HistoryChanged);
     }
@@ -801,7 +875,7 @@ impl Shared {
         if !history.remove(id) {
             return;
         }
-        history.store();
+        self.history_writer.mark_dirty();
         eprintln!("den-den-mushi: history remove id={id}");
         let _ = self.signal_tx.send(OutSignal::HistoryChanged);
     }
@@ -889,17 +963,23 @@ pub async fn serve(
     ui_tx: std::sync::mpsc::Sender<UiEvent>,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<UiCommand>,
     replace: bool,
-) -> Result<Arc<RwLock<Settings>>, String> {
+) -> Result<(Arc<RwLock<Settings>>, HistoryFlush), String> {
     let (signal_tx, mut signal_rx) = tokio::sync::mpsc::unbounded_channel();
     // The one live settings copy: overlay > config.toml > default. The
     // same Arc is handed back to the caller for the overlay.
-    let overlay = crate::settings::load_overlay(&theme::settings_path());
+    let overlay = theme::settings_path()
+        .map(|path| crate::settings::load_overlay(&path))
+        .unwrap_or_default();
     let settings = Arc::new(RwLock::new(Settings::from_config(config.clone(), &overlay)));
     let (history_max, history_persist) = {
         let settings = settings.read().expect("settings");
         (settings.history_max, settings.history_persist)
     };
-    let history = HistoryLog::load(history_max, history_persist, theme::history_path());
+    let history = HistoryLog::load(
+        history_max,
+        history_persist,
+        theme::history_path().unwrap_or_default(),
+    );
     let shared = Arc::new(Shared::with_history(
         history,
         config,
@@ -960,9 +1040,11 @@ pub async fn serve(
         (connection.clone(), NOTIFICATIONS_NAME),
         (control_connection.clone(), CONTROL_NAME),
     ] {
+        let lost_shared = Arc::clone(&shared);
         tokio::spawn(async move {
             name_lost(watched, name).await;
             eprintln!("den-den-mushi: another daemon took {name}; exiting");
+            lost_shared.flush_history();
             std::process::exit(0);
         });
     }
@@ -1014,7 +1096,18 @@ pub async fn serve(
     std::mem::forget(connection);
     std::mem::forget(control_connection);
     eprintln!("den-den-mushi: listening on {NOTIFICATIONS_NAME} and {CONTROL_NAME}");
-    Ok(settings)
+    Ok((settings, HistoryFlush { shared }))
+}
+
+/// Saves pending history on shutdown. The daemon holds one for its lifetime.
+pub struct HistoryFlush {
+    shared: Arc<Shared>,
+}
+
+impl HistoryFlush {
+    pub fn flush(&self) {
+        self.shared.flush_history();
+    }
 }
 
 async fn claim(
@@ -1038,6 +1131,113 @@ async fn claim(
         ),
         Err(error) => Err(error.to_string()),
     }
+}
+
+/// Largest icon file read from disk.
+const MAX_ICON_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Largest icon decoded, per side. A bigger header is refused before any
+/// pixels are allocated.
+const MAX_ICON_DIMENSION: i32 = 4096;
+/// Longest side of the decoded copy handed to the card.
+const ICON_DECODE_PX: i32 = crate::model::ICON_MAX_PX;
+
+/// Whether `path` can be an icon: a regular file, after symlinks, of
+/// bounded size. `stat` does not open the file, so a FIFO or device
+/// cannot block the bus here.
+fn is_icon_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| {
+        meta.file_type().is_file() && meta.len() > 0 && meta.len() <= MAX_ICON_FILE_BYTES
+    })
+}
+
+/// The card's copy of `note`. A file icon is read and decoded here, on the
+/// bus side, into a small RGBA image, so GTK never opens a path a client
+/// sent. History keeps the path. An icon that does not decode becomes the
+/// glyph fallback.
+fn for_display(mut note: Note) -> Note {
+    if let IconSource::File(path) = &note.icon {
+        note.icon = load_icon_file(path).unwrap_or(IconSource::Glyph(String::new()));
+    }
+    note
+}
+
+fn load_icon_file(path: &Path) -> Option<IconSource> {
+    decode_icon(&read_icon_bytes(path)?)
+}
+
+/// Read a bounded regular file. `O_NONBLOCK` keeps a FIFO swapped in after
+/// the `stat` from blocking, and the type and size are checked again on
+/// the open descriptor.
+fn read_icon_bytes(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_ICON_FILE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_ICON_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_ICON_FILE_BYTES).then_some(bytes)
+}
+
+/// Size to decode a `width` x `height` image at: the same aspect, longest
+/// side at most `max`. `None` when the header is out of bounds.
+fn icon_decode_size(width: i32, height: i32, max: i32) -> Option<(i32, i32)> {
+    if width <= 0 || height <= 0 || width > MAX_ICON_DIMENSION || height > MAX_ICON_DIMENSION {
+        return None;
+    }
+    Some(crate::model::fit_within(width, height, max))
+}
+
+fn decode_icon(bytes: &[u8]) -> Option<IconSource> {
+    use gtk4::gdk_pixbuf::PixbufLoader;
+    use gtk4::prelude::PixbufLoaderExt;
+    let loader = PixbufLoader::new();
+    let refused = std::rc::Rc::new(std::cell::Cell::new(false));
+    let refused_in_handler = std::rc::Rc::clone(&refused);
+    loader.connect_size_prepared(move |loader, width, height| {
+        match icon_decode_size(width, height, ICON_DECODE_PX) {
+            Some((w, h)) if (w, h) != (width, height) => loader.set_size(w, h),
+            Some(_) => {}
+            None => {
+                // A zero size tells the loader module to stop before it
+                // allocates the image.
+                refused_in_handler.set(true);
+                loader.set_size(0, 0);
+            }
+        }
+    });
+    let written = loader.write(bytes);
+    let closed = loader.close();
+    if refused.get() || written.is_err() || closed.is_err() {
+        return None;
+    }
+    let pixbuf = loader.pixbuf()?;
+    let width = pixbuf.width();
+    let height = pixbuf.height();
+    let stride = pixbuf.rowstride();
+    let mut data = pixbuf.read_pixel_bytes().to_vec();
+    // The last row of a pixbuf may be shorter than the stride.
+    data.resize(
+        (stride.max(0) as usize).saturating_mul(height.max(0) as usize),
+        0,
+    );
+    decode_image_data(
+        width,
+        height,
+        stride,
+        pixbuf.has_alpha(),
+        pixbuf.bits_per_sample(),
+        pixbuf.n_channels(),
+        &data,
+    )
 }
 
 fn clamp(value: &str, max: usize) -> String {
@@ -1129,18 +1329,20 @@ fn hint_urgency(hints: &HashMap<String, OwnedValue>) -> Urgency {
     Urgency::Normal
 }
 
-fn icon_from_hints(app_icon: &str, hints: &HashMap<String, OwnedValue>) -> IconSource {
-    if let Some(image) = hints
-        .get("image-data")
-        .or_else(|| hints.get("image_data"))
-        .and_then(decode_hint_image)
-    {
+fn icon_from_hints(
+    app_icon: &str,
+    image: Option<IconSource>,
+    hints: &HashMap<String, OwnedValue>,
+) -> IconSource {
+    if let Some(image) = image {
         return image;
     }
-    if let Some(path) = hint_string(hints, "image-path").filter(|path| Path::new(path).is_file()) {
+    if let Some(path) =
+        hint_string(hints, "image-path").filter(|path| is_icon_file(Path::new(path)))
+    {
         return IconSource::File(path.into());
     }
-    if Path::new(app_icon).is_file() {
+    if is_icon_file(Path::new(app_icon)) {
         return IconSource::File(app_icon.into());
     }
     if !app_icon.is_empty() {
@@ -1149,26 +1351,135 @@ fn icon_from_hints(app_icon: &str, hints: &HashMap<String, OwnedValue>) -> IconS
     IconSource::Glyph(String::new())
 }
 
-fn decode_hint_image(value: &OwnedValue) -> Option<IconSource> {
-    let structure = <&Structure>::try_from(value).ok()?;
-    let fields = structure.fields();
-    if fields.len() < 7 {
-        return None;
-    }
-    let width: i32 = field_i32(&fields[0])?;
-    let height: i32 = field_i32(&fields[1])?;
-    let stride: i32 = field_i32(&fields[2])?;
-    let has_alpha: bool = bool::try_from(&fields[3]).ok()?;
-    let bits: i32 = field_i32(&fields[4])?;
-    let channels: i32 = field_i32(&fields[5])?;
-    let data = Vec::<u8>::try_from(fields[6].try_clone().ok()?).ok()?;
-    decode_image_data(width, height, stride, has_alpha, bits, channels, &data)
+/// Signature of an `image-data` hint.
+const IMAGE_DATA_SIGNATURE: &str = "(iiibiiay)";
+
+/// `Notify` hints, decoded straight off the bus.
+///
+/// Decoding `a{sv}` into `HashMap<String, OwnedValue>` turns an `ay`
+/// inside a variant into one boxed `Value` per byte, and the old
+/// `image-data` path then cloned that array again before copying it into a
+/// `Vec<u8>`: a 2048x2048 image cost gigabytes and seconds before any size
+/// check ran. Here `image-data` pixels are borrowed from the message,
+/// checked against the caps, and sampled down to a small icon, and only
+/// hints of basic types are kept. Other container hints are skipped.
+pub struct Hints {
+    values: HashMap<String, OwnedValue>,
+    /// Decoded `image-data` (or the older `image_data`) icon, if valid.
+    image: Option<IconSource>,
 }
 
-fn field_i32(value: &Value<'_>) -> Option<i32> {
-    i32::try_from(value)
-        .ok()
-        .or_else(|| u32::try_from(value).ok().map(|number| number as i32))
+impl zbus::zvariant::Type for Hints {
+    fn signature() -> zbus::zvariant::Signature<'static> {
+        zbus::zvariant::Signature::from_static_str_unchecked("a{sv}")
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Hints {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(HintsVisitor)
+    }
+}
+
+struct HintsVisitor;
+
+impl<'de> serde::de::Visitor<'de> for HintsVisitor {
+    type Value = Hints;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("notification hints (a{sv})")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Hints, A::Error> {
+        let mut values = HashMap::new();
+        let mut image = None;
+        let mut legacy_image = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match map.next_value::<HintValue>()? {
+                HintValue::Basic(value) => {
+                    values.insert(key, value);
+                }
+                HintValue::Image(decoded) => match key.as_str() {
+                    "image-data" => image = decoded,
+                    "image_data" => legacy_image = decoded,
+                    _ => {}
+                },
+                HintValue::Skipped => {}
+            }
+        }
+        Ok(Hints {
+            values,
+            image: image.or(legacy_image),
+        })
+    }
+}
+
+/// One hint value: a basic type kept as a `Value`, a decoded image, or
+/// something this daemon never reads.
+enum HintValue {
+    Basic(OwnedValue),
+    Image(Option<IconSource>),
+    Skipped,
+}
+
+impl<'de> serde::Deserialize<'de> for HintValue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // A variant arrives as a sequence: its signature, then its value.
+        deserializer.deserialize_any(HintValueVisitor)
+    }
+}
+
+struct HintValueVisitor;
+
+/// `image-data` fields, with the pixels borrowed from the message.
+type RawImage<'a> = (i32, i32, i32, bool, i32, i32, &'a [u8]);
+
+impl<'de> serde::de::Visitor<'de> for HintValueVisitor {
+    type Value = HintValue;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a variant hint value")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<HintValue, A::Error> {
+        fn basic<'de, T, A>(seq: &mut A) -> Result<HintValue, A::Error>
+        where
+            T: serde::Deserialize<'de> + Into<Value<'static>>,
+            A: serde::de::SeqAccess<'de>,
+        {
+            Ok(seq
+                .next_element::<T>()?
+                .and_then(|value| OwnedValue::try_from(value.into()).ok())
+                .map_or(HintValue::Skipped, HintValue::Basic))
+        }
+        let signature = seq
+            .next_element::<zbus::zvariant::Signature<'_>>()?
+            .ok_or_else(|| serde::de::Error::custom("hint variant without a signature"))?;
+        match signature.as_str() {
+            "b" => basic::<bool, A>(&mut seq),
+            "y" => basic::<u8, A>(&mut seq),
+            "n" => basic::<i16, A>(&mut seq),
+            "q" => basic::<u16, A>(&mut seq),
+            "i" => basic::<i32, A>(&mut seq),
+            "u" => basic::<u32, A>(&mut seq),
+            "x" => basic::<i64, A>(&mut seq),
+            "t" => basic::<u64, A>(&mut seq),
+            "d" => basic::<f64, A>(&mut seq),
+            "s" => basic::<String, A>(&mut seq),
+            IMAGE_DATA_SIGNATURE => {
+                let image = seq.next_element::<RawImage<'de>>()?.and_then(
+                    |(width, height, rowstride, has_alpha, bits, channels, data)| {
+                        decode_image_data(width, height, rowstride, has_alpha, bits, channels, data)
+                    },
+                );
+                Ok(HintValue::Image(image))
+            }
+            _ => {
+                seq.next_element::<serde::de::IgnoredAny>()?;
+                Ok(HintValue::Skipped)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1853,6 +2164,7 @@ mod tests {
             ],
         );
 
+        shared.flush_history();
         let loaded = HistoryLog::load(100, true, path);
         assert_history_log(
             &loaded,
@@ -2460,7 +2772,7 @@ mod tests {
     #[test]
     fn patch_settings_writes_the_file_and_applies_it() {
         let _state = StateDir::lock();
-        let path = theme::settings_path();
+        let path = theme::settings_path().expect("state dir");
         assert!(!path.exists());
         let (shared, ui_rx, mut signals) = test_shared();
         {
@@ -2512,7 +2824,7 @@ mod tests {
     #[test]
     fn a_patch_with_the_running_value_still_records_the_override() {
         let _state = StateDir::lock();
-        let path = theme::settings_path();
+        let path = theme::settings_path().expect("state dir");
         let (shared, ui_rx, mut signals) = test_shared();
         // Setting the value that is already running records the override
         // in the file — a later `config.toml` change will not move it —
@@ -2557,6 +2869,7 @@ mod tests {
         let mut on = test_settings();
         on.history_persist = true;
         assert!(!shared.apply_settings(on));
+        shared.flush_history();
         let text = std::fs::read_to_string(&path).expect("stored on switch");
         assert!(text.contains("note 1"));
         assert!(text.contains("note 2"));
@@ -2732,7 +3045,7 @@ mod tests {
     async fn exercise_control_api() {
         let (ui_tx, ui_rx) = std::sync::mpsc::channel();
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let config_dir = theme::state_dir().join("cfg");
+        let config_dir = theme::state_dir().expect("state dir").join("cfg");
         std::fs::create_dir_all(&config_dir).expect("config dir");
         let real_config = config_dir.join("real-config.toml");
         let config_bytes = b"# keep this comment\nhistory_max = 40\nnamespace = \"kept\"\n";
@@ -3027,7 +3340,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         while ui_rx.try_recv().is_ok() {}
-        let path = theme::settings_path();
+        let path = theme::settings_path().expect("state dir");
         assert!(!path.exists());
 
         // The report before any change: values with their sources.
@@ -3151,7 +3464,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         while ui_rx.try_recv().is_ok() {}
-        let config_dir = theme::state_dir().join("cfg");
+        let config_dir = theme::state_dir().expect("state dir").join("cfg");
         let config_path = config_dir.join("config.toml");
         let real_config = config_dir.join("real-config.toml");
         let rules_path = config_dir.join("rules.toml");
@@ -3255,5 +3568,202 @@ mod tests {
             .await
             .expect("timed out waiting for a signal")
             .expect("signal stream ended")
+    }
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "den-den-mushi-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn write_png(path: &Path, width: i32, height: i32) {
+        use gtk4::gdk_pixbuf::{Colorspace, Pixbuf};
+        let pixbuf = Pixbuf::new(Colorspace::Rgb, true, 8, width, height).expect("pixbuf");
+        pixbuf.fill(0x3366_99ff);
+        pixbuf.savev(path, "png", &[]).expect("png");
+    }
+
+    #[test]
+    fn icon_files_must_be_bounded_regular_files() {
+        let dir = scratch_dir("icon-kinds");
+        let small = dir.join("small.png");
+        write_png(&small, 16, 16);
+        assert!(is_icon_file(&small));
+        assert!(!is_icon_file(&dir));
+        assert!(!is_icon_file(&dir.join("missing.png")));
+        assert!(!is_icon_file(Path::new("/dev/null")));
+
+        let empty = dir.join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(!is_icon_file(&empty));
+
+        let huge = dir.join("huge.png");
+        std::fs::File::create(&huge)
+            .unwrap()
+            .set_len(MAX_ICON_FILE_BYTES + 1)
+            .unwrap();
+        assert!(!is_icon_file(&huge));
+        assert!(read_icon_bytes(&huge).is_none());
+
+        let fifo = dir.join("fifo.png");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        assert!(!is_icon_file(&fifo));
+        // Opened non-blocking and refused on the descriptor: no writer needed.
+        assert!(read_icon_bytes(&fifo).is_none());
+
+        let mut hints = HashMap::new();
+        hints.insert(
+            "image-path".to_string(),
+            OwnedValue::try_from(Value::from(fifo.to_str().unwrap())).unwrap(),
+        );
+        assert_eq!(
+            icon_from_hints("", None, &hints),
+            IconSource::Glyph(String::new())
+        );
+        assert_eq!(
+            icon_from_hints(small.to_str().unwrap(), None, &HashMap::new()),
+            IconSource::File(small.clone())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icon_decode_size_keeps_aspect_and_refuses_huge_headers() {
+        assert_eq!(icon_decode_size(64, 32, 128), Some((64, 32)));
+        assert_eq!(icon_decode_size(512, 256, 128), Some((128, 64)));
+        assert_eq!(icon_decode_size(4096, 1, 128), Some((128, 1)));
+        assert_eq!(icon_decode_size(0, 10, 128), None);
+        assert_eq!(icon_decode_size(MAX_ICON_DIMENSION + 1, 10, 128), None);
+        assert_eq!(icon_decode_size(10, i32::MAX, 128), None);
+    }
+
+    #[test]
+    fn file_icons_reach_the_card_decoded_and_small() {
+        let dir = scratch_dir("icon-decode");
+        let wide = dir.join("wide.png");
+        write_png(&wide, 400, 200);
+        match load_icon_file(&wide) {
+            Some(IconSource::Rgba {
+                width,
+                height,
+                rgba,
+            }) => {
+                assert_eq!((width, height), (128, 64));
+                assert_eq!(rgba.len(), 128 * 64 * 4);
+            }
+            other => panic!("expected a decoded icon, got {other:?}"),
+        }
+
+        let giant = dir.join("giant.png");
+        write_png(&giant, MAX_ICON_DIMENSION + 1, 2);
+        assert!(load_icon_file(&giant).is_none());
+
+        let garbage = dir.join("garbage.png");
+        std::fs::write(&garbage, b"not an image at all").unwrap();
+        assert!(load_icon_file(&garbage).is_none());
+
+        let mut note = blank(1);
+        note.icon = IconSource::File(wide.clone());
+        assert!(matches!(
+            for_display(note.clone()).icon,
+            IconSource::Rgba { .. }
+        ));
+        note.icon = IconSource::File(garbage);
+        assert_eq!(for_display(note).icon, IconSource::Glyph(String::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wire_hints(entries: Vec<(&str, Value<'_>)>) -> Hints {
+        use zbus::zvariant::serialized::Context;
+        let map: HashMap<&str, Value<'_>> = entries.into_iter().collect();
+        let ctxt = Context::new_dbus(zbus::zvariant::LE, 0);
+        let data = zbus::zvariant::to_bytes(ctxt, &map).expect("encode hints");
+        let (hints, _): (Hints, usize) = data.deserialize().expect("decode hints");
+        hints
+    }
+
+    fn image_value(width: i32, height: i32, has_alpha: bool, channels: i32) -> Value<'static> {
+        let stride = width * channels;
+        let mut bytes = vec![0u8; (stride * height) as usize];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        Value::from(
+            zbus::zvariant::StructureBuilder::new()
+                .add_field(width)
+                .add_field(height)
+                .add_field(stride)
+                .add_field(has_alpha)
+                .add_field(8i32)
+                .add_field(channels)
+                .add_field(bytes)
+                .build(),
+        )
+    }
+
+    #[test]
+    fn wire_hints_keep_basic_values_and_skip_containers() {
+        let hints = wire_hints(vec![
+            ("urgency", Value::from(2u8)),
+            ("category", Value::from("email.arrived")),
+            ("transient", Value::from(true)),
+            ("value", Value::from(42i32)),
+            ("list", Value::from(vec!["a", "b"])),
+        ]);
+        assert_eq!(hint_urgency(&hints.values), Urgency::Critical);
+        assert_eq!(
+            hint_string(&hints.values, "category").as_deref(),
+            Some("email.arrived")
+        );
+        assert!(hint_flag(&hints.values, "transient"));
+        assert!(hints.values.contains_key("value"));
+        assert!(!hints.values.contains_key("list"));
+        assert!(hints.image.is_none());
+    }
+
+    #[test]
+    fn wire_image_data_is_decoded_small_and_never_kept_raw() {
+        let hints = wire_hints(vec![("image-data", image_value(256, 128, true, 4))]);
+        assert!(!hints.values.contains_key("image-data"));
+        match hints.image {
+            Some(IconSource::Rgba {
+                width,
+                height,
+                rgba,
+            }) => {
+                assert_eq!((width, height), (128, 64));
+                assert_eq!(rgba.len(), 128 * 64 * 4);
+            }
+            other => panic!("expected a small icon, got {other:?}"),
+        }
+        let legacy = wire_hints(vec![("image_data", image_value(16, 16, false, 3))]);
+        assert!(matches!(
+            icon_from_hints("spotify", legacy.image, &legacy.values),
+            IconSource::Rgba {
+                width: 16,
+                height: 16,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn wire_image_data_over_the_caps_is_dropped() {
+        let hints = wire_hints(vec![
+            ("image-data", image_value(1024, 1024, true, 4)),
+            ("category", Value::from("im")),
+        ]);
+        assert!(hints.image.is_none());
+        assert!(hints.values.contains_key("category"));
+        let hints = wire_hints(vec![("image-data", image_value(8, 8, true, 5))]);
+        assert!(hints.image.is_none());
     }
 }
