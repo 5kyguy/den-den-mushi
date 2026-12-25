@@ -342,11 +342,14 @@ struct BodyTag<'a> {
 fn sanitize_body(body: &str, keep_tags: bool) -> String {
     let mut out = String::with_capacity(body.len() + 16);
     let mut open: Vec<&'static str> = Vec::new();
+    let ends = tag_ends(body.as_bytes());
     let mut rest = body;
     while let Some(c) = rest.chars().next() {
         match c {
             '<' => {
-                if let Some((tag, len)) = parse_body_tag(rest) {
+                let at = body.len() - rest.len();
+                let end = ends.get(at + 1).copied().flatten().map(|end| end - at);
+                if let Some((tag, len)) = parse_body_tag(rest, end) {
                     apply_body_tag(&tag, keep_tags, &mut out, &mut open);
                     rest = &rest[len..];
                     continue;
@@ -368,7 +371,7 @@ fn sanitize_body(body: &str, keep_tags: bool) -> String {
                 }
             }
             '\n' | '\t' => out.push(c),
-            c if c.is_control() => {}
+            c if c.is_control() || is_xml_nonchar(c) => {}
             c => out.push(c),
         }
         rest = &rest[c.len_utf8()..];
@@ -444,23 +447,9 @@ fn push_close(out: &mut String, name: &str) {
 /// A tag at the start of `text` and its byte length. Anything that is not
 /// a well-formed tag (`a < b`, `<3`, an unclosed `<b`) is `None` and is
 /// shown as text.
-fn parse_body_tag(text: &str) -> Option<(BodyTag<'_>, usize)> {
-    let bytes = text.as_bytes();
-    let mut quote = None;
-    let mut end = None;
-    for (index, &byte) in bytes.iter().enumerate().skip(1) {
-        match (quote, byte) {
-            (Some(q), b) if b == q => quote = None,
-            (Some(_), _) => {}
-            (None, b'"' | b'\'') => quote = Some(byte),
-            (None, b'<') => return None,
-            (None, b'>') => {
-                end = Some(index);
-                break;
-            }
-            (None, _) => {}
-        }
-    }
+///
+/// `end` is where the tag's `>` sits, from [`tag_ends`].
+fn parse_body_tag(text: &str, end: Option<usize>) -> Option<(BodyTag<'_>, usize)> {
     let end = end?;
     let mut inner = &text[1..end];
     let closing = inner.starts_with('/');
@@ -535,13 +524,51 @@ fn parse_body_attrs(mut text: &str) -> Option<Vec<(&str, &str)>> {
     }
 }
 
+/// For each byte offset, where a tag scan that starts there outside quotes
+/// finds its closing `>`: a quote skips to its partner, and an unquoted `<`
+/// or the end of the text means no tag. A tag opened at `i` ends at
+/// `ends[i + 1]`. Built right to left in one pass, so a body full of
+/// unclosed `<"` costs linear time instead of a rescan per `<`.
+fn tag_ends(bytes: &[u8]) -> Vec<Option<usize>> {
+    let mut ends = vec![None; bytes.len() + 1];
+    let mut next_double: Option<usize> = None;
+    let mut next_single: Option<usize> = None;
+    for index in (0..bytes.len()).rev() {
+        ends[index] = match bytes[index] {
+            b'>' => Some(index),
+            b'<' => None,
+            b'"' => next_double.and_then(|close| ends[close + 1]),
+            b'\'' => next_single.and_then(|close| ends[close + 1]),
+            _ => ends[index + 1],
+        };
+        match bytes[index] {
+            b'"' => next_double = Some(index),
+            b'\'' => next_single = Some(index),
+            _ => {}
+        }
+    }
+    ends
+}
+
+/// U+FFFE and U+FFFF are not XML characters; GMarkup refuses them, which
+/// would blank the card.
+fn is_xml_nonchar(c: char) -> bool {
+    matches!(c, '\u{FFFE}' | '\u{FFFF}')
+}
+
+/// Longest entity looked at: `&`, up to 11 name bytes, `;`. A bare `&`
+/// therefore looks ahead a bounded distance, not to the end of the body.
+const MAX_ENTITY_LEN: usize = 13;
+
 /// Byte length of a markup entity at the start of `text`, when it is one
 /// GMarkup accepts and it names a printable character.
 fn entity_len(text: &str) -> Option<usize> {
-    let semi = text[1..].find(';')? + 1;
-    if semi > 12 {
-        return None;
-    }
+    let semi = text
+        .bytes()
+        .take(MAX_ENTITY_LEN)
+        .skip(1)
+        .position(|byte| byte == b';')?
+        + 1;
     let name = &text[1..semi];
     let ok = match name {
         "amp" | "lt" | "gt" | "quot" | "apos" => true,
@@ -555,7 +582,7 @@ fn entity_len(text: &str) -> Option<usize> {
                     None
                 };
             code.and_then(char::from_u32)
-                .is_some_and(|c| !c.is_control() || c == '\n' || c == '\t')
+                .is_some_and(|c| (!c.is_control() || c == '\n' || c == '\t') && !is_xml_nonchar(c))
         }
     };
     ok.then_some(semi + 1)
@@ -842,6 +869,35 @@ mod tests {
         assert_eq!(clamp_paragraphs("short", 3), ("short".into(), 1));
         assert_eq!(clamp_paragraphs("a\nb", 2), ("a\nb".into(), 2));
         assert!(parses(&clamp_paragraphs(&body, 1).0));
+    }
+
+    #[test]
+    fn body_markup_escapes_xml_nonchar_entities() {
+        for entity in ["&#xFFFE;", "&#x0FFFE;", "&#065534;", "&#xFFFF;", "&#65535;"] {
+            let out = body_markup(&format!("a{entity}b"));
+            assert_eq!(out, format!("a&amp;{}b", &entity[1..]));
+            assert!(parses(&out), "{entity}");
+        }
+        assert_eq!(body_markup("&#xFFFD;"), "&#xFFFD;");
+        assert_eq!(body_markup("a\u{FFFE}b\u{FFFF}c"), "abc");
+    }
+
+    #[test]
+    fn body_markup_scans_hostile_bodies_in_linear_time() {
+        let started = std::time::Instant::now();
+        for body in [
+            format!("head {} tail", "<\"".repeat(200_000)),
+            format!("head {} tail", "&".repeat(400_000)),
+            format!("head {} tail", "<a b='".repeat(100_000)),
+        ] {
+            let out = body_markup(&body);
+            assert!(out.starts_with("head "));
+            assert!(out.ends_with(" tail"));
+            assert!(parses(&out));
+        }
+        assert_eq!(body_markup("<\"<b>x</b>"), "&lt;\"<b>x</b>");
+        assert_eq!(body_markup("<a href=\"x>y\">z</a>"), "<u>z</u>");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

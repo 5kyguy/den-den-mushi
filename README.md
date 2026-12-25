@@ -155,7 +155,8 @@ by app and summary, with the body as its description. Cards do not take
 keyboard focus from the app you are typing in, so the keyboard path is a
 compositor binding to `den-den-mushi dismiss` and `invoke` (see Hyprland
 below). Where a card does get focus (an ordinary window when layer shell
-is missing), Esc or Delete dismisses it and Enter runs its default action.
+is missing), Esc or Delete dismisses it and Enter or Space runs its default
+action.
 
 ### Do not disturb
 
@@ -193,8 +194,8 @@ offered that action, then closes it with reason 2. A card with no default
 action is only dismissed. A left click sends the action in the same case.
 Right click on a card dismisses that card, also with reason 2. An empty
 stack is a no-op. `invoke` never runs an `r2-d2-exec-argv` program; only
-activating the card itself does, with a left click or with Enter while it
-has keyboard focus (see [Running a program on click](#running-a-program-on-click)).
+activating the card itself does, with a left click or with Enter or Space
+while it has keyboard focus (see [Running a program on click](#running-a-program-on-click)).
 
 ### History
 
@@ -476,7 +477,8 @@ URI/file openers (`sh`, `bash`, `env`, `python`, `xdg-open`).
   still resolved to confirm it exists. A relative list entry never matches.
   The listed path is what runs, with the rest of the array as arguments and
   no shell, so `argv[0]` stays as listed.
-- Only a left click on the card runs it. `Invoke`, `InvokeHistory`,
+- Only activating the card itself runs it: a left click, or Enter or
+  Space while the card has keyboard focus. `Invoke`, `InvokeHistory`,
   `den-den-mushi invoke`, a click in the history panel, and action buttons
   send `ActionInvoked` as usual but never run the program.
 - `SetSettings` cannot change the list: edit `config.toml` and restart the
