@@ -113,6 +113,7 @@ The process takes `org.freedesktop.Notifications` on the session bus. The
 r2-d2 shell's Quickshell notification server claims that same name. Run one
 of them. `den-den-mushi --replace` asks to replace the current owner, and
 the replaced daemon then exits, so an upgrade leaves no second copy behind.
+`den-den-mushi --version` (or `-V`) prints the version.
 
 ```bash
 notify-send -a Spotify "Now playing" "Jet Plane — local file"
@@ -122,13 +123,36 @@ notify-send -a Venmo -A pay=Pay -A decline=Decline "Gary requested \$40" "for th
 
 Left click runs the `default` action. Right click dismisses. The × stays
 hidden until the pointer is on the card, then it dismisses too. Action
-buttons invoke their own keys. A thin accent line along the bottom tracks
-the timeout and pauses while the pointer is on the card. Critical
-notifications never auto-expire, even if the sender asked for a timeout.
-`replaces_id` updates the open card.
+buttons invoke their own keys; they wrap onto a second row rather than
+widen the card, a label past 24 characters ends in an ellipsis with the
+full text in its tooltip, and a card draws at most six of them. A thin
+accent line along the bottom tracks the timeout and pauses while the
+pointer is on the card. Critical notifications never auto-expire, even if
+the sender asked for a timeout. `replaces_id` updates the open card.
+
+At most 8 cards are on screen at once (`MAX_CARDS` in `src/ui.rs`). A
+ninth closes the oldest card with reason 1, as if it had expired; it stays
+in history.
 
 Low-battery notifications (category `device.battery`, or a "low battery"
-summary) use the warning color. Critical uses danger.
+summary) use the warning color. Critical uses danger. Low urgency steps
+back: a muted edge, timeout line, and app name.
+
+The body is the freedesktop markup subset. `<b>`, `<i>`, `<u>`, `<s>`,
+`<tt>`, `<sub>`, `<sup>`, `<small>`, `<big>`, and `<span>` (color, weight,
+style, underline, and strikethrough only) are kept. `<a href>` shows its
+text underlined; the card does not open links. `<br>` is a line break,
+`<img>` and unknown tags are dropped with their text kept, and a bare `&` or
+`<` shows as itself. A card shows three body lines and a history row two,
+counting explicit line breaks; the last line ends in an ellipsis when
+there is more.
+
+Screen readers get each card as a status (an alert when critical), named
+by app and summary, with the body as its description. Cards do not take
+keyboard focus from the app you are typing in, so the keyboard path is a
+compositor binding to `den-den-mushi dismiss` and `invoke` (see Hyprland
+below). Where a card does get focus (an ordinary window when layer shell
+is missing), Esc or Delete dismisses it and Enter runs its default action.
 
 ### Do not disturb
 
@@ -236,9 +260,11 @@ with the accent and draws a thin accent line under the header. The search
 field filters the list as you type, matching the app name, title, and
 body. History is grouped by app, newest first, with a sticky header
 (glyph, uppercase name, count). A row is the title and a relative time,
-then the body clamped to two lines. Hover shows ×, which calls
-`RemoveHistory`. A click calls `InvokeHistory`. An empty list says
-`All caught up.`
+then the body clamped to two lines. A dismissed row (closed by hand, not
+expired) has a muted title and says so in its tooltip. Hover shows ×,
+which calls `RemoveHistory`. A click calls `InvokeHistory`. With keyboard
+focus, Tab moves between rows, Enter or Space invokes, and Delete removes;
+focus shows × like hover does. An empty list says `All caught up.`
 
 The panel is a client of the control API below. It does not keep a
 second copy of history or of do not disturb.
@@ -247,7 +273,7 @@ second copy of history or of do not disturb.
 
 The bottom of the panel is a collapsible list, one row per app that has
 history or a saved rule: mute, a timeout (`default`, `5s`, `10s`,
-`sticky`), and bypass do-not-disturb. Changes go through `SetRule` and
+`sticky`), and bypass do-not-disturb (the `BYPASS` column). Changes go through `SetRule` and
 are written to `~/.config/den-den-mushi/rules.toml` immediately. The
 daemon applies them on the next notification.
 
@@ -329,6 +355,10 @@ busctl --user call org.freedesktop.Notifications /com/skyguy/DenDenMushi \
 The panel calls these methods. This daemon does not change quickshell
 or r2-d2.
 
+The control interface has no access control of its own: any program on
+your session bus can call it. [SECURITY.md](SECURITY.md) covers the trust
+model, what is stored on disk, and how to report a problem.
+
 ### Hyprland
 
 In `hyprland.conf`:
@@ -375,7 +405,9 @@ over 180ms (ease-out), and leaves the same way in reverse over 120ms
 (ease-in). Cards below a dismissed one move up on a spring. `replaces_id`,
 and a stack tag (`x-dunst-stack-tag` or `x-canonical-private-synchronous`,
 same app), crossfade that card's content in place over 120ms. `motion = false`
-skips those, and the panel's slide, and jumps to the end state.
+skips those, the panel's slide, and the hover crossfades, and jumps to the
+end state. GTK's own `gtk-enable-animations` (the desktop's reduced-motion
+switch) turning off does the same, whatever `motion` says.
 
 r2-d2 already blurs this layer. `config/hypr/looknfeel.lua` uses the current
 `hl.layer_rule` form (the same one the Hyprland wiki documents for layer
@@ -482,8 +514,8 @@ rules stay in the notification history panel.
 
 ### systemd --user
 
-For manual installs; Arch users get the packaged unit from the AUR package
-instead.
+For manual installs; Arch users who build the `packaging/` package with
+`makepkg` get its unit in `/usr/lib/systemd/user/` instead.
 
 ```bash
 mkdir -p ~/.config/systemd/user ~/.local/bin

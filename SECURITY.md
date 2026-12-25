@@ -1,0 +1,61 @@
+# Security
+
+den-den-mushi is a per-user desktop daemon. This file describes what it
+trusts, what it stores, and how to report a problem.
+
+## Trust model
+
+The daemon runs as you, on your D-Bus **session** bus. It owns
+`org.freedesktop.Notifications` and serves the control interface
+`com.skyguy.DenDenMushi` at `/com/skyguy/DenDenMushi` on that same
+connection.
+
+The session bus does not authenticate callers beyond "a process running as
+this user in this session". Any such process can:
+
+- send notifications, including critical ones and ones that use the
+  `r2-d2-*` hints the r2-d2 desktop sets;
+- call every control method: dismiss or invoke cards, read or clear
+  history, change do not disturb, settings, and per-app rules.
+
+So the daemon treats every session-bus client as you. It is not a security
+boundary between programs you run, and it does not try to be one. A
+program that should not be able to do these things should not get access
+to your session bus (for example, run it in a sandbox with a filtered bus
+proxy).
+
+Some hints ask the daemon to act on your behalf when a card's default
+action runs. They are subject to the same rule: anything that can reach
+your session bus can send them. See `CHANGELOG.md` for how that
+handling changes between releases.
+
+## Local storage
+
+Everything stays on the machine; the daemon makes no network requests.
+
+- History: `$XDG_STATE_HOME/den-den-mushi/history.json` (mode `0600`,
+  directory `0700`), written by renaming a temporary file. It holds the
+  app name, icon name or path, summary, body, urgency, time, and actions of
+  every saved notification, so it can contain message previews, codes, and
+  other private text. Set `history_persist = false` to keep history in
+  memory only, `history_max = 0` to keep none, or run
+  `den-den-mushi history clear`. Senders that set the freedesktop
+  `transient` hint are never saved.
+- Rules: `~/.config/den-den-mushi/rules.toml` (mode `0600`).
+- Do not disturb: `$XDG_STATE_HOME/den-den-mushi/dnd`.
+
+## Notification content
+
+Summaries are shown as plain text. Bodies are parsed as the freedesktop
+markup subset and rebuilt before GTK sees them: only a short list of
+formatting tags is kept, `<span>` keeps color and style attributes only,
+`<img>` and unknown tags are dropped, and stray `<` or `&` are escaped. A
+link (`<a href>`) shows its text underlined; the daemon never opens a URL
+from a notification. Image data and icon files are decoded locally by GTK.
+
+## Reporting a vulnerability
+
+Please do not open a public issue. Report it privately through
+[GitHub's vulnerability reporting](https://github.com/5kyguy/den-den-mushi/security/advisories/new)
+for this repository, with the version (`den-den-mushi --version`), what you
+sent or ran, and what happened.

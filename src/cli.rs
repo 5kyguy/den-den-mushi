@@ -39,6 +39,11 @@ impl DndArgs {
     }
 }
 
+/// What `--version` and `-V` print: the package name and version.
+pub fn version_line() -> String {
+    format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+}
+
 pub fn parse_dnd_args(args: &[&str]) -> Result<DndArgs, String> {
     let mut action = None;
     let mut json = false;
@@ -351,6 +356,13 @@ pub fn format_history(entries: &[HistoryEntry], json: bool, limit: Option<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_line_names_the_package_and_version() {
+        let line = version_line();
+        assert_eq!(line, format!("den-den-mushi {}", env!("CARGO_PKG_VERSION")));
+        assert!(!line.contains('\n'));
+    }
 
     #[test]
     fn dnd_defaults_to_toggle_unless_it_is_only_watching() {

@@ -26,7 +26,15 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const CARD_WIDTH: i32 = 380;
+/// Cards on screen at once. The oldest closes (reason 1) when a ninth
+/// arrives. README documents this number.
 const MAX_CARDS: usize = 8;
+/// Action buttons drawn on one card. The rest stay reachable over the bus.
+const MAX_ACTION_BUTTONS: usize = 6;
+/// Body lines on a card.
+const BODY_LINES: i32 = 3;
+/// Characters an action label shows before it ellipsizes.
+const ACTION_LABEL_CHARS: i32 = 24;
 /// Matches `.glyph` font-size in the theme stylesheet.
 const GLYPH_PX: i32 = 11;
 
@@ -109,7 +117,7 @@ struct LiveCard {
     body: gtk::Label,
     time: gtk::Label,
     corner: gtk::Stack,
-    actions: gtk::Box,
+    actions: gtk::FlowBox,
     progress: gtk::Box,
     progress_track: gtk::Box,
     created_unix: i64,
@@ -308,6 +316,8 @@ impl Shell {
         }
         self.sync_input_region();
         self.sync_window();
+        self.sync_motion_class();
+        self.panel.set_motion(self.motion());
         self.panel.tick();
     }
 
@@ -343,9 +353,24 @@ impl Shell {
         }
     }
 
-    /// The live motion switch.
+    /// The live motion switch, off as well when GTK animations are off.
     fn motion(&self) -> bool {
-        self.settings.read().expect("settings").motion
+        motion::effective(
+            self.settings.read().expect("settings").motion,
+            system_animations(),
+        )
+    }
+
+    /// CSS transitions follow the same switch as the springs.
+    fn sync_motion_class(&self) {
+        let still = !self.motion();
+        if self.window.has_css_class("no-motion") != still {
+            if still {
+                self.window.add_css_class("no-motion");
+            } else {
+                self.window.remove_css_class("no-motion");
+            }
+        }
     }
 
     fn on_frame(&mut self, clock: &gdk::FrameClock) -> bool {
@@ -695,9 +720,12 @@ fn card_height(card: &LiveCard) -> f64 {
 
 fn refresh_card(card: &mut LiveCard, note: &Note) {
     card.app.set_text(&display_app(&note.app_name));
+    card.app
+        .set_tooltip_text(Some(&display_app(&note.app_name)));
+    describe_card(&card.root, note);
     card.title.set_text(&note.summary);
     card.title.set_visible(!note.summary.is_empty());
-    set_body(&card.body, &note.body);
+    set_body(&card.body, &note.body, BODY_LINES);
     card.body.set_visible(!note.body.is_empty());
     card.expire_ms = note.expire_ms;
     card.remaining_ms = note.expire_ms.unwrap_or(0) as f64;
@@ -708,10 +736,9 @@ fn refresh_card(card: &mut LiveCard, note: &Note) {
     card.has_default.set(note.has_default);
     card.root.remove_css_class("critical");
     card.root.remove_css_class("battery");
-    if note.urgency == crate::model::Urgency::Critical {
-        card.root.add_css_class("critical");
-    } else if note.battery {
-        card.root.add_css_class("battery");
+    card.root.remove_css_class("low");
+    if let Some(class) = urgency_class(note) {
+        card.root.add_css_class(class);
     }
     refill_icon(&card.icon_slot, note);
     let commands = card.commands.clone();
@@ -726,7 +753,7 @@ fn build_card(
     commands: tokio::sync::mpsc::UnboundedSender<UiCommand>,
     motion_enabled: bool,
 ) -> LiveCard {
-    let body = build_body(note, commands.clone());
+    let body = build_body(note, commands.clone(), motion_enabled);
     let fade = CrossfadeBin::new();
     fade.set_current(body.root.upcast_ref());
     let slide = SlideBin::new();
@@ -772,16 +799,30 @@ fn build_card(
     }
 }
 
-fn build_body(note: &Note, commands: tokio::sync::mpsc::UnboundedSender<UiCommand>) -> CardBody {
-    let root = gtk::Box::new(Orientation::Vertical, 0);
+fn build_body(
+    note: &Note,
+    commands: tokio::sync::mpsc::UnboundedSender<UiCommand>,
+    motion_enabled: bool,
+) -> CardBody {
+    // Screen readers announce a critical card at once and a normal one
+    // politely. The role is fixed at construction.
+    let role = if note.urgency == crate::model::Urgency::Critical {
+        gtk::AccessibleRole::Alert
+    } else {
+        gtk::AccessibleRole::Status
+    };
+    let root = gtk::Box::builder()
+        .orientation(Orientation::Vertical)
+        .accessible_role(role)
+        .focusable(true)
+        .build();
     root.add_css_class("card");
     root.set_size_request(CARD_WIDTH, -1);
     root.set_overflow(Overflow::Hidden);
-    if note.urgency == crate::model::Urgency::Critical {
-        root.add_css_class("critical");
-    } else if note.battery {
-        root.add_css_class("battery");
+    if let Some(class) = urgency_class(note) {
+        root.add_css_class(class);
     }
+    describe_card(&root, note);
 
     let row = gtk::Box::new(Orientation::Horizontal, 0);
     let edge = gtk::Box::new(Orientation::Vertical, 0);
@@ -799,17 +840,17 @@ fn build_body(note: &Note, commands: tokio::sync::mpsc::UnboundedSender<UiComman
     icon_slot.set_valign(Align::Center);
     refill_icon(&icon_slot, note);
 
-    // Natural width, and ellipsize only when the row is actually out of
-    // room. Start-align plus ellipsize made GTK use the ellipsis as the
-    // width, so "SPOTIFY" drew as "SPOTIF…".
+    // The name takes the free width of the row and ellipsizes only past
+    // it. As the hexpand child it is offered its full natural width first,
+    // so "SPOTIFY" stays whole; a 60-character name stops short of the
+    // corner instead of pushing it off the card.
     let app = gtk::Label::new(Some(&display_app(&note.app_name)));
     app.add_css_class("app");
-    app.set_halign(Align::Start);
-    app.set_hexpand(false);
+    app.set_halign(Align::Fill);
+    app.set_hexpand(true);
     app.set_xalign(0.0);
-    // No ellipsize here. With ellipsize on, GTK sizes the label to the
-    // ellipsis and "SPOTIFY" draws as "SPOTIF…". The clock is the hexpand
-    // child, so it shrinks first if the row actually runs out of room.
+    app.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    app.set_tooltip_text(Some(&display_app(&note.app_name)));
 
     let time = gtk::Label::new(Some(&relative_time(note.created_unix, unix_now())));
     time.add_css_class("time");
@@ -817,10 +858,7 @@ fn build_body(note: &Note, commands: tokio::sync::mpsc::UnboundedSender<UiComman
     time.set_halign(Align::End);
     time.set_xalign(1.0);
 
-    let close = gtk::Button::with_label("×");
-    close.add_css_class("close");
-    close.set_valign(Align::Center);
-    close.set_halign(Align::End);
+    let close = close_button("Dismiss", "Dismiss notification");
     // The button is not the visible stack child until hover, so it must
     // not take clicks while the time is showing.
     close.set_can_target(false);
@@ -836,24 +874,11 @@ fn build_body(note: &Note, commands: tokio::sync::mpsc::UnboundedSender<UiComman
     // One slot at the right inset. Idle shows the time flush with that
     // inset; hover crossfades to the ×. A hidden button beside the time
     // left a hollow gap.
-    let corner = gtk::Stack::new();
-    corner.add_css_class("corner");
-    corner.set_transition_type(gtk::StackTransitionType::Crossfade);
-    corner.set_transition_duration(150);
-    corner.set_hhomogeneous(false);
-    corner.set_vhomogeneous(false);
-    corner.set_interpolate_size(true);
-    corner.set_halign(Align::End);
-    corner.set_valign(Align::Center);
-    corner.add_named(&time, Some("time"));
-    corner.add_named(&close, Some("close"));
-    corner.set_visible_child_name("time");
+    let corner = corner_stack(&time, &close, motion_enabled);
+    corner.set_interpolate_size(motion_enabled);
 
-    let spacer = gtk::Box::new(Orientation::Horizontal, 0);
-    spacer.set_hexpand(true);
     header.append(&icon_slot);
     header.append(&app);
-    header.append(&spacer);
     header.append(&corner);
 
     let title = gtk::Label::new(Some(&note.summary));
@@ -863,12 +888,22 @@ fn build_body(note: &Note, commands: tokio::sync::mpsc::UnboundedSender<UiComman
 
     let body = gtk::Label::new(None);
     body.add_css_class("body");
-    clamp_lines(&body, 3);
-    set_body(&body, &note.body);
+    clamp_lines(&body, BODY_LINES);
+    set_body(&body, &note.body, BODY_LINES);
     body.set_visible(!note.body.is_empty());
 
-    let actions = gtk::Box::new(Orientation::Horizontal, 6);
+    let actions = gtk::FlowBox::new();
     actions.add_css_class("actions");
+    actions.set_selection_mode(gtk::SelectionMode::None);
+    actions.set_homogeneous(false);
+    actions.set_column_spacing(6);
+    actions.set_row_spacing(6);
+    actions.set_min_children_per_line(1);
+    actions.set_max_children_per_line(MAX_ACTION_BUTTONS as u32);
+    actions.set_valign(Align::Start);
+    // Natural width keeps the buttons packed to the left; FlowBox spreads
+    // its columns over any extra width it is given.
+    actions.set_halign(Align::Start);
     actions.set_visible(!note.actions.is_empty());
     let commands_actions = commands.clone();
     let action_id = note.id;
@@ -940,6 +975,33 @@ fn build_body(note: &Note, commands: tokio::sync::mpsc::UnboundedSender<UiComman
     });
     root.add_controller(right);
 
+    // Keyboard, when the surface has focus (the ordinary-window fallback,
+    // or a compositor that hands it over): Esc or Delete dismisses, Enter
+    // or Space runs the default action. Focus inside the card shows the
+    // close button and pauses the timeout, like the pointer does.
+    let key = gtk::EventControllerKey::new();
+    let commands_key = commands.clone();
+    let key_id = note.id;
+    let has_default_key = Rc::clone(&has_default);
+    key.connect_key_pressed(move |_, keyval, _, _| match keyval {
+        gdk::Key::Escape | gdk::Key::Delete | gdk::Key::BackSpace => {
+            let _ = commands_key.send(UiCommand::Closed {
+                id: key_id,
+                reason: REASON_DISMISSED,
+            });
+            glib::Propagation::Stop
+        }
+        gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space if has_default_key.get() => {
+            let _ = commands_key.send(UiCommand::Action {
+                id: key_id,
+                key: "default".into(),
+            });
+            glib::Propagation::Stop
+        }
+        _ => glib::Propagation::Proceed,
+    });
+    root.add_controller(key);
+
     CardBody {
         root,
         app,
@@ -960,9 +1022,9 @@ fn build_body(note: &Note, commands: tokio::sync::mpsc::UnboundedSender<UiComman
 impl LiveCard {
     /// `replaces_id` and a stack tag both land here: the slot stays put and
     /// the face crossfades. The outer height stays at the current card so
-    /// neighbors do not move during the 120ms.
+    /// neighbors do not move during the 120ms. Only called with motion on.
     fn begin_replace(&mut self, note: &Note) {
-        let body = build_body(note, self.commands.clone());
+        let body = build_body(note, self.commands.clone(), true);
         let old_height = self.slide.height();
         self.fade.start(body.root.upcast_ref(), old_height);
         self.crossfade_start = Some(Instant::now());
@@ -992,7 +1054,7 @@ struct CardBody {
     body: gtk::Label,
     time: gtk::Label,
     corner: gtk::Stack,
-    actions: gtk::Box,
+    actions: gtk::FlowBox,
     progress: gtk::Box,
     progress_track: gtk::Box,
     close: gtk::Button,
@@ -1026,7 +1088,7 @@ pub(crate) fn clamp_lines(label: &gtk::Label, lines: i32) {
 }
 
 fn update_hover(card: &LiveCard) {
-    let over = pointer_over(&card.root);
+    let over = pointer_over(&card.root) || focus_inside(&card.root);
     if over != card.paused.get() {
         if over {
             card.root.add_css_class("hover");
@@ -1077,6 +1139,88 @@ pub(crate) fn pointer_over(widget: &impl IsA<gtk::Widget>) -> bool {
     point.x() >= 0.0 && point.y() >= 0.0 && point.x() < width && point.y() < height
 }
 
+/// True when keyboard focus is on `widget` or inside it.
+pub(crate) fn focus_inside(widget: &impl IsA<gtk::Widget>) -> bool {
+    let widget = widget.upcast_ref::<gtk::Widget>();
+    widget
+        .root()
+        .and_then(|root| root.focus())
+        .is_some_and(|focus| &focus == widget || focus.is_ancestor(widget))
+}
+
+/// GTK's own reduced-motion switch (`gtk-enable-animations`).
+pub(crate) fn system_animations() -> bool {
+    gtk::Settings::default().is_none_or(|settings| settings.is_gtk_enable_animations())
+}
+
+/// The × shared by cards and history rows: a name for screen readers and
+/// a tooltip, since the glyph alone says nothing.
+pub(crate) fn close_button(tooltip: &str, name: &str) -> gtk::Button {
+    let close = gtk::Button::with_label("×");
+    close.add_css_class("close");
+    close.set_valign(Align::Center);
+    close.set_halign(Align::End);
+    close.set_tooltip_text(Some(tooltip));
+    close.update_property(&[gtk::accessible::Property::Label(name)]);
+    close
+}
+
+/// The time/× slot. Its crossfade stops with motion.
+pub(crate) fn corner_stack(
+    time: &gtk::Label,
+    close: &gtk::Button,
+    motion_enabled: bool,
+) -> gtk::Stack {
+    let corner = gtk::Stack::new();
+    corner.add_css_class("corner");
+    if motion_enabled {
+        corner.set_transition_type(gtk::StackTransitionType::Crossfade);
+        corner.set_transition_duration(150);
+    } else {
+        corner.set_transition_type(gtk::StackTransitionType::None);
+        corner.set_transition_duration(0);
+    }
+    corner.set_hhomogeneous(false);
+    corner.set_vhomogeneous(false);
+    corner.set_halign(Align::End);
+    corner.set_valign(Align::Center);
+    corner.add_named(time, Some("time"));
+    corner.add_named(close, Some("close"));
+    corner.set_visible_child_name("time");
+    corner
+}
+
+fn urgency_class(note: &Note) -> Option<&'static str> {
+    match note.urgency {
+        crate::model::Urgency::Critical => Some("critical"),
+        _ if note.battery => Some("battery"),
+        crate::model::Urgency::Low => Some("low"),
+        crate::model::Urgency::Normal => None,
+    }
+}
+
+/// Name and description for screen readers: "APP: summary" and the body
+/// as plain text.
+fn describe_card(root: &gtk::Box, note: &Note) {
+    let app = display_app(&note.app_name);
+    let name = if note.summary.is_empty() {
+        app
+    } else {
+        format!("{app}: {}", note.summary)
+    };
+    root.update_property(&[
+        gtk::accessible::Property::Label(&name),
+        gtk::accessible::Property::Description(&body_text(&note.body)),
+    ]);
+}
+
+/// The body as plain text, the way the card draws it.
+pub(crate) fn body_text(body: &str) -> String {
+    gtk::pango::parse_markup(&crate::model::body_markup_plain(body), '\0')
+        .map(|(_, text, _)| text.to_string())
+        .unwrap_or_default()
+}
+
 pub(crate) fn unix_now() -> i64 {
     glib::real_time() / 1_000_000
 }
@@ -1088,13 +1232,27 @@ fn update_relative_time(card: &LiveCard) {
     }
 }
 
-pub(crate) fn set_body(label: &gtk::Label, body: &str) {
-    let prepared = crate::model::prepare_body(body);
-    if prepared.contains('<') && gtk::pango::parse_markup(&prepared, '\0').is_ok() {
-        label.set_markup(&prepared);
+/// Sanitized markup, so tags never show as text and a stray `&` or
+/// `<a href>` no longer drops the whole body to plain text.
+///
+/// Pango clamps `lines` per paragraph, so four short lines would all
+/// show under a three-line clamp. A body with line breaks keeps at most
+/// `lines` of them, one line each; a body without breaks wraps up to
+/// `lines`. Either way the label never needs more than `lines` lines.
+pub(crate) fn set_body(label: &gtk::Label, body: &str, lines: i32) {
+    let (markup, paragraphs) =
+        crate::model::clamp_paragraphs(&crate::model::body_markup(body), lines.max(1) as usize);
+    let markup = if gtk::pango::parse_markup(&markup, '\0').is_ok() {
+        markup
     } else {
-        label.set_text(&prepared);
-    }
+        crate::model::clamp_paragraphs(
+            &crate::model::body_markup_plain(body),
+            lines.max(1) as usize,
+        )
+        .0
+    };
+    label.set_lines(if paragraphs > 1 { 1 } else { lines });
+    label.set_markup(&markup);
 }
 
 fn refill_icon(slot: &gtk::Box, note: &Note) {
@@ -1152,19 +1310,29 @@ fn icon_exists(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn refill_actions(box_: &gtk::Box, note: &Note, invoke: impl Fn(String) + Clone + 'static) {
-    while let Some(child) = box_.first_child() {
-        box_.remove(&child);
-    }
-    for (key, label) in &note.actions {
-        let button = gtk::Button::with_label(label);
+/// Buttons wrap onto a second line instead of widening the card, and a
+/// long label ellipsizes with the full text in its tooltip.
+fn refill_actions(flow: &gtk::FlowBox, note: &Note, invoke: impl Fn(String) + Clone + 'static) {
+    flow.remove_all();
+    for (key, text) in note.actions.iter().take(MAX_ACTION_BUTTONS) {
+        let label = gtk::Label::new(Some(text));
+        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        label.set_max_width_chars(ACTION_LABEL_CHARS);
+        let button = gtk::Button::new();
+        button.set_child(Some(&label));
         button.add_css_class("action");
+        button.set_tooltip_text(Some(text));
         let invoke = invoke.clone();
         let key = key.clone();
         button.connect_clicked(move |_| invoke(key.clone()));
-        box_.append(&button);
+        flow.insert(&button, -1);
+        if let Some(slot) = button.parent() {
+            // Tab goes straight to the button, not to an empty wrapper.
+            slot.set_focusable(false);
+            slot.set_halign(Align::Start);
+        }
     }
-    box_.set_visible(!note.actions.is_empty());
+    flow.set_visible(!note.actions.is_empty());
 }
 
 mod slide {
@@ -1408,6 +1576,14 @@ mod fade {
     }
 
     impl WidgetImpl for CrossfadeBin {
+        // Without this a custom widget is constant-size, so GTK measured
+        // the card at width -1: the body label wrapped at its one-character
+        // natural width and the card reserved every clamped line it could
+        // ever need. Height-for-width measures it at the real card width.
+        fn request_mode(&self) -> gtk::SizeRequestMode {
+            gtk::SizeRequestMode::HeightForWidth
+        }
+
         fn measure(&self, orientation: Orientation, for_size: i32) -> (i32, i32, i32, i32) {
             if orientation == Orientation::Vertical && self.locked.get() > 0 {
                 let height = self.locked.get();

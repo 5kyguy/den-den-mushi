@@ -30,6 +30,12 @@ pub const SPRING_MASS: f64 = 1.0;
 /// ease-in and the card is still on screen at 60ms.
 pub const RESTACK_DELAY_MS: u64 = EXIT_MS;
 
+/// Motion runs only when the config allows it and GTK animations are on
+/// (`gtk-enable-animations`, the desktop's reduced-motion switch).
+pub fn effective(config: bool, system_animations: bool) -> bool {
+    config && system_animations
+}
+
 pub fn enter_duration(enabled: bool) -> Duration {
     duration_ms(enabled, ENTER_MS)
 }
@@ -304,6 +310,14 @@ pub fn visible_input_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_needs_the_config_and_gtk_animations() {
+        assert!(effective(true, true));
+        assert!(!effective(true, false));
+        assert!(!effective(false, true));
+        assert!(!effective(false, false));
+    }
 
     fn curve(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
         cubic_bezier(x1, y1, x2, y2, x)
