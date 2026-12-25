@@ -228,6 +228,14 @@ mod tests {
 
     static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
+    /// `SetSettings` is an unauthenticated bus call, so it must not be able
+    /// to widen what a notification may run.
+    #[test]
+    fn set_settings_cannot_touch_the_exec_allowlist() {
+        let patch = serde_json::from_str::<Patch>(r#"{"exec_allowlist": ["/bin/sh"]}"#);
+        assert!(patch.is_err());
+    }
+
     struct Scratch {
         dir: std::path::PathBuf,
     }
