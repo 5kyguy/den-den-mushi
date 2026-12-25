@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   gate:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -31,7 +31,7 @@ jobs:
           cargo_lock="$(awk '/^name = "den-den-mushi"$/ { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)"
           pkgbuild="$(sed -n 's/^pkgver=\(.*\)$/\1/p' packaging/PKGBUILD | head -1)"
           srcinfo="$(sed -n 's/^[[:space:]]*pkgver = \(.*\)$/\1/p' packaging/.SRCINFO | head -1)"
-          changelog="$(sed -n 's/^## \[\([^]]*\)\].*/\1/p' CHANGELOG.md | grep -vx 'Unreleased' | head -1)"
+          changelog="$(sed -nE 's/^## \[?v?([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CHANGELOG.md | head -1)"
           echo "tag=$TAG Cargo.toml=$cargo_toml Cargo.lock=$cargo_lock PKGBUILD=$pkgbuild .SRCINFO=$srcinfo CHANGELOG.md=$changelog"
           fail=0
           for pair in "Cargo.toml=$cargo_toml" "Cargo.lock=$cargo_lock" "packaging/PKGBUILD=$pkgbuild" "packaging/.SRCINFO=$srcinfo" "CHANGELOG.md=$changelog"; do
@@ -67,7 +67,7 @@ jobs:
 
   build:
     needs: gate
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,7 +107,7 @@ jobs:
 
   publish:
     needs: [gate, build]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
