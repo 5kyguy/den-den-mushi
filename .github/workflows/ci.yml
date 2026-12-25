@@ -1,0 +1,88 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: rust (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.85", stable]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - name: system packages
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libgtk4-layer-shell-dev
+      - name: cargo fmt
+        if: matrix.toolchain == 'stable'
+        run: cargo fmt --check
+      - name: cargo clippy
+        if: matrix.toolchain == 'stable'
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: cargo test
+        run: cargo test --locked
+      - name: cargo metadata
+        run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
+
+  scripts:
+    name: shell and packaging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bash -n
+        run: |
+          for f in scripts/*.sh packaging/PKGBUILD; do
+            bash -n "$f"
+          done
+      - name: shellcheck
+        run: shellcheck scripts/*.sh
+      - name: versions agree
+        run: |
+          cargo_toml="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+          cargo_lock="$(awk '/^name = "den-den-mushi"$/ { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)"
+          pkgbuild="$(sed -n 's/^pkgver=\(.*\)$/\1/p' packaging/PKGBUILD | head -1)"
+          srcinfo="$(sed -n 's/^[[:space:]]*pkgver = \(.*\)$/\1/p' packaging/.SRCINFO | head -1)"
+          changelog="$(sed -nE 's/^## \[?v?([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CHANGELOG.md | head -1)"
+          echo "Cargo.toml=$cargo_toml Cargo.lock=$cargo_lock PKGBUILD=$pkgbuild .SRCINFO=$srcinfo CHANGELOG.md=$changelog"
+          fail=0
+          for pair in "Cargo.toml=$cargo_toml" "Cargo.lock=$cargo_lock" "packaging/PKGBUILD=$pkgbuild" "packaging/.SRCINFO=$srcinfo" "CHANGELOG.md=$changelog"; do
+            if [ -z "${pair#*=}" ] || [ "${pair#*=}" != "$cargo_toml" ]; then
+              echo "::error::${pair%%=*} version '${pair#*=}' does not match Cargo.toml '$cargo_toml'"
+              fail=1
+            fi
+          done
+          exit "$fail"
+
+  markdown:
+    name: markdown
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: DavidAnson/markdownlint-cli2-action@3ce8f712b5d8f31acd8e201be6d97e3d2bb23eb7 # v25.1.0
+        with:
+          globs: |
+            **/*.md

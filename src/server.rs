@@ -1,4 +1,8 @@
-//! org.freedesktop.Notifications on the session bus.
+//! org.freedesktop.Notifications on the session bus, and the daemon's own
+//! control interface under a separate name, `com.skyguy.DenDenMushi`.
+//!
+//! The two names are held by two connections, so a caller that only knows
+//! `org.freedesktop.Notifications` cannot reach the control object.
 //!
 //! The GTK thread never runs inside a D-Bus method. Notifications cross
 //! to the UI on a channel, and clicks come back the same way.
@@ -19,6 +23,13 @@ use zbus::fdo::RequestNameFlags;
 use zbus::object_server::SignalContext;
 use zbus::zvariant::{OwnedValue, Structure, Value};
 use zbus::{interface, Connection, ConnectionBuilder, MatchRule, MessageStream, MessageType};
+
+/// The freedesktop notification server name and object.
+pub const NOTIFICATIONS_NAME: &str = "org.freedesktop.Notifications";
+pub const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
+/// The control interface: its own bus name and object.
+pub const CONTROL_NAME: &str = "com.skyguy.DenDenMushi";
+pub const CONTROL_PATH: &str = "/com/skyguy/DenDenMushi";
 
 // `Note` is the event payload. Boxing it would only exist to satisfy the lint.
 #[allow(clippy::large_enum_variant)]
@@ -94,6 +105,8 @@ struct Shared {
     settings: Arc<RwLock<Settings>>,
     ui_tx: std::sync::mpsc::Sender<UiEvent>,
     signal_tx: tokio::sync::mpsc::UnboundedSender<OutSignal>,
+    /// Runs an `r2-d2-exec-argv` program that passed the allowlist.
+    launcher: crate::exec::Launcher,
 }
 
 pub struct NotificationService {
@@ -129,7 +142,15 @@ impl NotificationService {
         let battery = is_battery(&category, &app_name, &summary, &body);
         let glyph_hint = hint_string(&hints, "r2-d2-glyph");
         let (action_pairs, mut has_default) = pair_actions(&actions);
-        let exec = hint_string(&hints, "r2-d2-exec-argv").and_then(|value| parse_exec_argv(&value));
+        // With no allowlist the hint is ignored outright: it neither runs
+        // nor makes the card clickable.
+        let exec = if self.shared.config.exec_allowlist.is_empty() {
+            None
+        } else {
+            hint_string(&hints, "r2-d2-exec-argv")
+                .and_then(|value| parse_exec_argv(&value))
+                .filter(|argv| crate::exec::check(argv, &self.shared.config.exec_allowlist).is_ok())
+        };
         let stack_tag = stack_tag_from(&hints);
         if exec.is_some() {
             has_default = true;
@@ -269,9 +290,13 @@ impl NotificationService {
 
 /// Control API for the CLI and a future dashboard.
 ///
-/// One object on the session bus: `com.skyguy.DenDenMushi` at
-/// `/com/skyguy/DenDenMushi`, served by the owner of
+/// One object on the session bus: interface `com.skyguy.DenDenMushi` at
+/// `/com/skyguy/DenDenMushi`, under its own bus name
+/// `com.skyguy.DenDenMushi`. It is not reachable through
 /// `org.freedesktop.Notifications`. `DoNotDisturb` is a property.
+///
+/// The interface is unauthenticated, so nothing here runs a notification's
+/// `r2-d2-exec-argv` program: `Invoke` and `InvokeHistory` only signal.
 /// `SetDoNotDisturb` writes it and emits `PropertiesChanged` when it changes.
 /// History methods are the same object: a dashboard calls `History`,
 /// `ClearHistory`, `RemoveHistory`, and `InvokeHistory`, and listens for
@@ -287,7 +312,8 @@ impl Controller {
 
     /// Run the newest card's default action when it has one, then close it.
     ///
-    /// A card that offered `default` emits `ActionInvoked` with that key,
+    /// Never runs `r2-d2-exec-argv`: that needs a click on the card. A card
+    /// that offered `default` emits `ActionInvoked` with that key,
     /// then `NotificationClosed` with reason 2. A card that did not is only
     /// dismissed, with that same close reason and no action signal.
     fn invoke(&self) {
@@ -352,6 +378,7 @@ impl Controller {
     /// with key `default` when the card offered one, then closes it. A card
     /// with no default action is only dismissed. An id that is only in
     /// history is left alone: the app was already told the notification closed.
+    /// Never runs `r2-d2-exec-argv`: that needs a click on the card.
     fn invoke_history(&self, id: u32) {
         self.shared.invoke_history(id);
     }
@@ -440,7 +467,7 @@ impl Controller {
 
 #[zbus::proxy(
     interface = "com.skyguy.DenDenMushi",
-    default_service = "org.freedesktop.Notifications",
+    default_service = "com.skyguy.DenDenMushi",
     default_path = "/com/skyguy/DenDenMushi"
 )]
 pub trait Control {
@@ -554,6 +581,7 @@ impl Shared {
             settings,
             ui_tx,
             signal_tx,
+            launcher: Arc::new(crate::exec::spawn),
         }
     }
 
@@ -672,7 +700,10 @@ impl Shared {
         }
     }
 
-    fn invoke_id(&self, id: u32, key: &str) {
+    /// A click on the card (`default`) or one of its action buttons. Only
+    /// `UiCommand::Action` from the GTK thread calls this, and it is the
+    /// one path that may run `r2-d2-exec-argv`, after the allowlist check.
+    fn activate_card(&self, id: u32, key: &str) {
         let exec = {
             let mut guard = self.inner.lock().expect("notification map");
             let Some(note) = guard.remove(id) else {
@@ -684,11 +715,25 @@ impl Shared {
                 None
             }
         };
-        self.emit_action(id, key, exec);
+        if let Some(argv) = exec {
+            self.run_clicked_exec(id, &argv);
+        }
+        self.emit_action(id, key);
     }
 
+    fn run_clicked_exec(&self, id: u32, argv: &[String]) {
+        match crate::exec::check(argv, &self.config.exec_allowlist) {
+            Ok(program) => (self.launcher)(&program, &argv[1..]),
+            Err(reason) => {
+                eprintln!("den-den-mushi: id={id} not running r2-d2-exec-argv: {reason}");
+            }
+        }
+    }
+
+    /// `Invoke` from the control interface. The exec hint is dropped
+    /// unread: a bus call is not a click.
     fn invoke_newest(&self) {
-        let (id, has_default, exec) = {
+        let (id, has_default) = {
             let mut guard = self.inner.lock().expect("notification map");
             let Some(id) = guard.newest() else {
                 return;
@@ -696,26 +741,27 @@ impl Shared {
             let Some(note) = guard.remove(id) else {
                 return;
             };
-            (id, note.has_default, note.exec)
+            (id, note.has_default)
         };
-        self.finish_default(id, has_default, exec);
+        self.finish_default(id, has_default);
     }
 
     /// `InvokeHistory`. No signal when the notification is already closed.
+    /// Like `Invoke`, it never runs the exec hint.
     fn invoke_history(&self, id: u32) {
-        let (has_default, exec) = {
+        let has_default = {
             let mut guard = self.inner.lock().expect("notification map");
             let Some(note) = guard.remove(id) else {
                 return;
             };
-            (note.has_default, note.exec)
+            note.has_default
         };
-        self.finish_default(id, has_default, exec);
+        self.finish_default(id, has_default);
     }
 
-    fn finish_default(&self, id: u32, has_default: bool, exec: Option<Vec<String>>) {
+    fn finish_default(&self, id: u32, has_default: bool) {
         if has_default {
-            self.emit_action(id, "default", exec);
+            self.emit_action(id, "default");
         } else {
             eprintln!("den-den-mushi: dismiss id={id}");
             self.emit_closed(id, REASON_DISMISSED);
@@ -795,10 +841,7 @@ impl Shared {
         Ok(())
     }
 
-    fn emit_action(&self, id: u32, key: &str, exec: Option<Vec<String>>) {
-        if let Some(argv) = exec {
-            spawn_exec(&argv);
-        }
+    fn emit_action(&self, id: u32, key: &str) {
         eprintln!("den-den-mushi: invoke id={id} action={key}");
         let _ = self.signal_tx.send(OutSignal::Action {
             id,
@@ -816,18 +859,18 @@ async fn publish_dnd(controller: &Controller, on: bool, ctxt: &SignalContext<'_>
     }
 }
 
-/// Resolves once this connection has lost `org.freedesktop.Notifications` to
-/// a replacement. The match rule names that one signal, so the first thing
+/// Resolves once this connection has lost `name` to a replacement. The
+/// match rule names that one signal, so the first thing
 /// that arrives is it. If the rule cannot be installed the daemon only
 /// loses the cleanup, not the name, and this never resolves.
-async fn name_lost(connection: Connection) {
+async fn name_lost(connection: Connection, name: &'static str) {
     let rule = MatchRule::builder()
         .msg_type(MessageType::Signal)
         .sender("org.freedesktop.DBus")
         .and_then(|rule| rule.path("/org/freedesktop/DBus"))
         .and_then(|rule| rule.interface("org.freedesktop.DBus"))
         .and_then(|rule| rule.member("NameLost"))
-        .and_then(|rule| rule.arg(0, "org.freedesktop.Notifications"))
+        .and_then(|rule| rule.arg(0, name))
         .map(|rule| rule.build());
     let Ok(rule) = rule else {
         return std::future::pending().await;
@@ -874,54 +917,62 @@ pub async fn serve(
         shared: Arc::clone(&shared),
     };
 
+    for line in crate::exec::describe(&shared.config.exec_allowlist) {
+        eprintln!("den-den-mushi: {line}");
+    }
+
+    // Two connections, one per name. Objects belong to a connection, not
+    // to a name, so with one connection the control object would still
+    // answer under `org.freedesktop.Notifications`.
     let connection = ConnectionBuilder::session()
         .map_err(|error| error.to_string())?
-        .serve_at("/org/freedesktop/Notifications", service)
+        .serve_at(NOTIFICATIONS_PATH, service)
         .map_err(|error| error.to_string())?
-        .serve_at("/com/skyguy/DenDenMushi", controller)
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    let control_connection = ConnectionBuilder::session()
+        .map_err(|error| error.to_string())?
+        .serve_at(CONTROL_PATH, controller)
         .map_err(|error| error.to_string())?
         .build()
         .await
         .map_err(|error| error.to_string())?;
 
-    let mut flags = RequestNameFlags::AllowReplacement | RequestNameFlags::DoNotQueue;
-    if replace {
-        flags |= RequestNameFlags::ReplaceExisting;
-    }
-    match connection
-        .request_name_with_flags("org.freedesktop.Notifications", flags)
-        .await
-    {
-        Ok(
-            zbus::fdo::RequestNameReply::PrimaryOwner | zbus::fdo::RequestNameReply::AlreadyOwner,
-        ) => {}
-        Ok(zbus::fdo::RequestNameReply::Exists | zbus::fdo::RequestNameReply::InQueue) => {
-            return Err(
-                "org.freedesktop.Notifications is already owned. Stop the other daemon (the r2-d2 shell notification server also claims this name) or start den-den-mushi with --replace."
-                    .into(),
-            );
-        }
-        Err(error) => return Err(error.to_string()),
+    // Claim the control name first. If it is already owned, fail before
+    // taking org.freedesktop.Notifications, so a restart loop cannot grab
+    // and drop notifications every second.
+    claim(&control_connection, CONTROL_NAME, replace, "").await?;
+    claim(
+        &connection,
+        NOTIFICATIONS_NAME,
+        replace,
+        " (the r2-d2 shell notification server also claims this name)",
+    )
+    .await?;
+
+    // Both names were requested with AllowReplacement, so `--replace` hands
+    // them to a newer daemon. Nothing else would ever tell this process: it
+    // would run on nameless for the rest of the session, and every upgrade
+    // would leave a copy behind. Exit cleanly when either name is lost —
+    // code 0, so a unit with Restart=on-failure stays down.
+    for (watched, name) in [
+        (connection.clone(), NOTIFICATIONS_NAME),
+        (control_connection.clone(), CONTROL_NAME),
+    ] {
+        tokio::spawn(async move {
+            name_lost(watched, name).await;
+            eprintln!("den-den-mushi: another daemon took {name}; exiting");
+            std::process::exit(0);
+        });
     }
 
-    // The name was requested with AllowReplacement, so `--replace` hands it
-    // to a newer daemon. Nothing else would ever tell this process: it would
-    // run on nameless for the rest of the session, and every upgrade would
-    // leave a copy behind. Exit cleanly when the name is lost — code 0, so a
-    // unit with Restart=on-failure stays down.
-    let replaced = connection.clone();
-    tokio::spawn(async move {
-        name_lost(replaced).await;
-        eprintln!("den-den-mushi: another daemon took org.freedesktop.Notifications; exiting");
-        std::process::exit(0);
-    });
-
-    let context = SignalContext::new(&connection, "/org/freedesktop/Notifications")
-        .map_err(|error| error.to_string())?;
-    let control_context = SignalContext::new(&connection, "/com/skyguy/DenDenMushi")
-        .map_err(|error| error.to_string())?;
-    let history_context = SignalContext::new(&connection, "/com/skyguy/DenDenMushi")
-        .map_err(|error| error.to_string())?;
+    let context =
+        SignalContext::new(&connection, NOTIFICATIONS_PATH).map_err(|error| error.to_string())?;
+    let control_context =
+        SignalContext::new(&control_connection, CONTROL_PATH).map_err(|error| error.to_string())?;
+    let history_context =
+        SignalContext::new(&control_connection, CONTROL_PATH).map_err(|error| error.to_string())?;
     tokio::spawn(async move {
         while let Some(signal) = signal_rx.recv().await {
             let result = match signal {
@@ -948,7 +999,7 @@ pub async fn serve(
         while let Some(command) = commands.recv().await {
             match command {
                 UiCommand::Closed { id, reason } => publisher.shared.close(id, reason),
-                UiCommand::Action { id, key } => publisher.shared.invoke_id(id, &key),
+                UiCommand::Action { id, key } => publisher.shared.activate_card(id, &key),
                 UiCommand::SetDoNotDisturb(on) => {
                     publish_dnd(&publisher, on, &control_context).await;
                 }
@@ -959,22 +1010,33 @@ pub async fn serve(
         }
     });
 
-    // Keep the connection alive for the process lifetime.
+    // Keep both connections alive for the process lifetime.
     std::mem::forget(connection);
-    eprintln!("den-den-mushi: listening on org.freedesktop.Notifications");
+    std::mem::forget(control_connection);
+    eprintln!("den-den-mushi: listening on {NOTIFICATIONS_NAME} and {CONTROL_NAME}");
     Ok(settings)
 }
 
-fn spawn_exec(argv: &[String]) {
-    if argv.is_empty() {
-        return;
+async fn claim(
+    connection: &Connection,
+    name: &'static str,
+    replace: bool,
+    hint: &str,
+) -> Result<(), String> {
+    let mut flags = RequestNameFlags::AllowReplacement | RequestNameFlags::DoNotQueue;
+    if replace {
+        flags |= RequestNameFlags::ReplaceExisting;
     }
-    match std::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .spawn()
-    {
-        Ok(_) => eprintln!("den-den-mushi: ran {}", argv[0]),
-        Err(error) => eprintln!("den-den-mushi: could not run {}: {error}", argv[0]),
+    match connection.request_name_with_flags(name, flags).await {
+        Ok(
+            zbus::fdo::RequestNameReply::PrimaryOwner | zbus::fdo::RequestNameReply::AlreadyOwner,
+        ) => Ok(()),
+        Ok(zbus::fdo::RequestNameReply::Exists | zbus::fdo::RequestNameReply::InQueue) => Err(
+            format!(
+                "{name} is already owned. Stop the other daemon{hint} or start den-den-mushi with --replace."
+            ),
+        ),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -1364,11 +1426,220 @@ mod tests {
         }
     }
 
+    type Launches = Arc<StdMutex<Vec<(PathBuf, Vec<String>)>>>;
+
+    /// A daemon whose `config.toml` allows `allow`, with a launcher that
+    /// records instead of spawning.
+    fn exec_shared(
+        allow: &[PathBuf],
+    ) -> (
+        Arc<Shared>,
+        Launches,
+        tokio::sync::mpsc::UnboundedReceiver<OutSignal>,
+    ) {
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let (signal_tx, signal_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut config = test_config();
+        config.exec_allowlist = allow
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        let mut shared = Shared::with_history(
+            HistoryLog::memory(100),
+            config,
+            test_settings_arc(),
+            RuleSet::new(Vec::new()),
+            PathBuf::new(),
+            Arc::new(AtomicBool::new(false)),
+            ui_tx,
+            signal_tx,
+        );
+        let launches: Launches = Arc::default();
+        let record = Arc::clone(&launches);
+        shared.launcher = Arc::new(move |program: &Path, args: &[String]| {
+            record
+                .lock()
+                .unwrap()
+                .push((program.to_path_buf(), args.to_vec()));
+        });
+        (Arc::new(shared), launches, signal_rx)
+    }
+
+    fn with_exec(id: u32, program: &Path) -> Note {
+        let mut note = blank(id);
+        note.exec = Some(vec![program.display().to_string(), "--open".into()]);
+        note
+    }
+
+    fn drain(signals: &mut tokio::sync::mpsc::UnboundedReceiver<OutSignal>) -> Vec<OutSignal> {
+        let mut out = Vec::new();
+        while let Ok(signal) = signals.try_recv() {
+            out.push(signal);
+        }
+        out
+    }
+
+    #[test]
+    fn invoke_never_runs_the_exec_hint_even_when_it_is_allowed() {
+        let scratch = crate::exec::tests::Scratch::new("invoke");
+        let program = scratch.program("tool", 0o755);
+        let (shared, launches, mut signals) = exec_shared(std::slice::from_ref(&program));
+        shared
+            .inner
+            .lock()
+            .expect("notification map")
+            .upsert(with_exec(1, &program));
+        shared.invoke_newest();
+        assert!(launches.lock().unwrap().is_empty());
+        // The sender still hears about the default action.
+        assert!(drain(&mut signals).contains(&OutSignal::Action {
+            id: 1,
+            key: "default".into(),
+        }));
+    }
+
+    #[test]
+    fn invoke_history_never_runs_the_exec_hint_even_when_it_is_allowed() {
+        let scratch = crate::exec::tests::Scratch::new("history");
+        let program = scratch.program("tool", 0o755);
+        let (shared, launches, mut signals) = exec_shared(std::slice::from_ref(&program));
+        let note = with_exec(2, &program);
+        shared.remember(&note, &[], false);
+        shared.inner.lock().expect("notification map").upsert(note);
+        shared.invoke_history(2);
+        assert!(launches.lock().unwrap().is_empty());
+        assert!(drain(&mut signals).contains(&OutSignal::Action {
+            id: 2,
+            key: "default".into(),
+        }));
+    }
+
+    #[test]
+    fn a_card_click_runs_an_allowed_program_by_its_literal_path() {
+        let scratch = crate::exec::tests::Scratch::new("click");
+        let program = scratch.program("tool", 0o755);
+        let (shared, launches, mut signals) = exec_shared(std::slice::from_ref(&program));
+        shared
+            .inner
+            .lock()
+            .expect("notification map")
+            .upsert(with_exec(3, &program));
+        shared.activate_card(3, "default");
+        assert_eq!(
+            *launches.lock().unwrap(),
+            vec![(program.clone(), vec!["--open".to_string()])]
+        );
+        assert!(drain(&mut signals).contains(&OutSignal::Action {
+            id: 3,
+            key: "default".into(),
+        }));
+    }
+
+    #[test]
+    fn a_card_click_does_not_run_a_program_outside_the_allowlist() {
+        let scratch = crate::exec::tests::Scratch::new("deny");
+        let listed = scratch.program("listed", 0o755);
+        let other = scratch.program("other", 0o755);
+        let (shared, launches, mut signals) = exec_shared(&[listed]);
+        shared
+            .inner
+            .lock()
+            .expect("notification map")
+            .upsert(with_exec(4, &other));
+        shared.activate_card(4, "default");
+        assert!(launches.lock().unwrap().is_empty());
+        // The click still counts as the default action.
+        assert!(drain(&mut signals).contains(&OutSignal::Action {
+            id: 4,
+            key: "default".into(),
+        }));
+
+        // An empty allowlist runs nothing, even a real absolute program.
+        let (shared, launches, _signals) = exec_shared(&[]);
+        shared
+            .inner
+            .lock()
+            .expect("notification map")
+            .upsert(with_exec(5, &other));
+        shared.activate_card(5, "default");
+        assert!(launches.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_action_button_never_runs_the_exec_hint() {
+        let scratch = crate::exec::tests::Scratch::new("button");
+        let program = scratch.program("tool", 0o755);
+        let (shared, launches, _signals) = exec_shared(std::slice::from_ref(&program));
+        shared
+            .inner
+            .lock()
+            .expect("notification map")
+            .upsert(with_exec(6, &program));
+        shared.activate_card(6, "reply");
+        assert!(launches.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_exec_hint_is_ignored_when_the_allowlist_is_empty() {
+        let hints = || {
+            let mut hints = HashMap::new();
+            hints.insert(
+                "r2-d2-exec-argv".to_string(),
+                OwnedValue::try_from(Value::from(r#"["/bin/true"]"#)).unwrap(),
+            );
+            hints
+        };
+        let (shared, ui_rx, _signals) = test_shared();
+        let service = NotificationService {
+            shared: Arc::clone(&shared),
+        };
+        service.notify("r2-d2", 0, "", "shot", "", vec![], hints(), -1);
+        match ui_rx.try_recv().unwrap() {
+            UiEvent::Upsert(note) => {
+                assert!(note.exec.is_none());
+                // The hint alone does not make the card clickable.
+                assert!(!note.has_default);
+            }
+            other => panic!("unexpected ui event {other:?}"),
+        }
+
+        let (shared, _launches, _signals) = exec_shared(&[PathBuf::from("/bin/true")]);
+        let service = NotificationService {
+            shared: Arc::clone(&shared),
+        };
+        let id = service.notify("r2-d2", 0, "", "shot", "", vec![], hints(), -1);
+        let kept = shared.inner.lock().expect("notification map");
+        let note = kept.active.get(&id).expect("shown");
+        assert_eq!(note.exec.as_deref(), Some(&["/bin/true".to_string()][..]));
+        assert!(note.has_default);
+        drop(kept);
+
+        // A parseable hint the allowlist will refuse does not make the
+        // card clickable, and is not kept for a later click.
+        let refused = || {
+            let mut hints = HashMap::new();
+            hints.insert(
+                "r2-d2-exec-argv".to_string(),
+                OwnedValue::try_from(Value::from(r#"["/bin/false"]"#)).unwrap(),
+            );
+            hints
+        };
+        let (shared, _launches, _signals) = exec_shared(&[PathBuf::from("/bin/true")]);
+        let service = NotificationService {
+            shared: Arc::clone(&shared),
+        };
+        let id = service.notify("r2-d2", 0, "", "shot", "", vec![], refused(), -1);
+        let kept = shared.inner.lock().expect("notification map");
+        let note = kept.active.get(&id).expect("shown");
+        assert!(note.exec.is_none());
+        assert!(!note.has_default);
+    }
+
     #[test]
     fn click_action_and_timeout_share_the_close_path() {
         let (shared, _, mut signals) = test_shared();
         show(&shared, 8);
-        shared.invoke_id(8, "pay");
+        shared.activate_card(8, "pay");
         assert_eq!(
             signals.try_recv().unwrap(),
             OutSignal::Action {
@@ -2334,7 +2605,7 @@ mod tests {
                 .request_name_with_flags("org.freedesktop.Notifications", own)
                 .await
                 .expect("own the name");
-            let lost = name_lost(owner.clone());
+            let lost = name_lost(owner.clone(), NOTIFICATIONS_NAME);
             tokio::pin!(lost);
 
             // Poll the watch so its match rule is on the bus before anything
@@ -2482,6 +2753,37 @@ mod tests {
         .expect("serve");
 
         let connection = zbus::Connection::session().await.expect("session bus");
+
+        // Two names, two owners: the control object answers only under
+        // com.skyguy.DenDenMushi, never under org.freedesktop.Notifications.
+        let dbus = zbus::fdo::DBusProxy::new(&connection)
+            .await
+            .expect("dbus proxy");
+        let notes_owner = dbus
+            .get_name_owner(zbus::names::BusName::try_from(NOTIFICATIONS_NAME).unwrap())
+            .await
+            .expect("notifications owner");
+        let control_owner = dbus
+            .get_name_owner(zbus::names::BusName::try_from(CONTROL_NAME).unwrap())
+            .await
+            .expect("control owner");
+        assert_ne!(notes_owner, control_owner);
+        let stray = ControlProxy::builder(&connection)
+            .destination(NOTIFICATIONS_NAME)
+            .expect("destination")
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .expect("stray proxy");
+        assert!(
+            stray.visible().await.is_err(),
+            "the control interface must not answer under org.freedesktop.Notifications"
+        );
+        assert!(
+            stray.invoke().await.is_err(),
+            "Invoke must not answer under org.freedesktop.Notifications"
+        );
+
         let control = ControlProxy::builder(&connection)
             .cache_properties(zbus::proxy::CacheProperties::Yes)
             .build()

@@ -6,9 +6,10 @@ trusts, what it stores, and how to report a problem.
 ## Trust model
 
 The daemon runs as you, on your D-Bus **session** bus. It owns
-`org.freedesktop.Notifications` and serves the control interface
-`com.skyguy.DenDenMushi` at `/com/skyguy/DenDenMushi` on that same
-connection.
+`org.freedesktop.Notifications`, which carries only the freedesktop
+notification interface, and serves the control interface
+`com.skyguy.DenDenMushi` at `/com/skyguy/DenDenMushi` under its own bus
+name, `com.skyguy.DenDenMushi`, on a second connection.
 
 The session bus does not authenticate callers beyond "a process running as
 this user in this session". Any such process can:
@@ -24,10 +25,16 @@ program that should not be able to do these things should not get access
 to your session bus (for example, run it in a sandbox with a filtered bus
 proxy).
 
-Some hints ask the daemon to act on your behalf when a card's default
-action runs. They are subject to the same rule: anything that can reach
-your session bus can send them. See `CHANGELOG.md` for how that
-handling changes between releases.
+## Running a program on click
+
+The `r2-d2-exec-argv` hint asks the daemon to run a program when a card is
+activated. Because any session-bus client can send it, it is off by
+default. It runs only a program that `exec_allowlist` in `config.toml`
+names by absolute path, matched literally, and only when you activate the
+card itself: a click, or Enter or Space while the card has keyboard focus.
+The control interface (`Invoke`, `InvokeHistory`) never runs it. The sender
+still controls the arguments, so never allowlist shells, interpreters, or
+URI/file openers. See the README section "Running a program on click".
 
 ## Local storage
 
