@@ -936,12 +936,13 @@ fn history_card(
     } else {
         format!("{app}: {}", entry.summary)
     };
-    // Dismissed means the card was closed by hand rather than left to
-    // expire, so it was seen. Dimmed, and said in the tooltip.
+    // Dismissed means closed by hand, or suppressed by mute or do not
+    // disturb (stored already dismissed), rather than left to expire.
+    // Dimmed, and said in the tooltip.
     let status = if entry.dismissed {
         root.add_css_class("dismissed");
-        root.set_tooltip_text(Some("Dismissed"));
-        "Dismissed. "
+        root.set_tooltip_text(Some("Dismissed (closed, muted, or do not disturb)"));
+        "Dismissed (closed, muted, or do not disturb). "
     } else {
         ""
     };

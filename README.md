@@ -265,11 +265,11 @@ with the accent and draws a thin accent line under the header. The search
 field filters the list as you type, matching the app name, title, and
 body. History is grouped by app, newest first, with a sticky header
 (glyph, uppercase name, count). A row is the title and a relative time,
-then the body clamped to two lines. A dismissed row (closed by hand, not
-expired) has a muted title and says so in its tooltip. Hover shows ×,
-which calls `RemoveHistory`. A click calls `InvokeHistory`. With keyboard
-focus, Tab moves between rows, Enter or Space invokes, and Delete removes;
-focus shows × like hover does. An empty list says `All caught up.`
+then the body clamped to two lines. A dismissed row (closed by hand, or
+suppressed by mute or do not disturb) has a muted title and says so in its
+tooltip. Hover shows ×, which calls `RemoveHistory`. A click calls
+`InvokeHistory`. With keyboard focus, Tab moves between rows, Enter or
+Space invokes, and Delete removes; focus shows × like hover does. An empty list says `All caught up.`
 
 The panel is a client of the control API below. It does not keep a
 second copy of history or of do not disturb.
