@@ -1,6 +1,7 @@
 //! den-den-mushi — a freedesktop notification daemon for Hyprland.
 
 mod cli;
+mod exec;
 mod gaps;
 mod history;
 mod model;
@@ -154,6 +155,7 @@ den-den-mushi — freedesktop notification daemon
 Usage:
   den-den-mushi              Run the daemon
   den-den-mushi --replace    Replace another owner of org.freedesktop.Notifications
+                             and com.skyguy.DenDenMushi
   den-den-mushi dismiss      Close the newest card
   den-den-mushi dismiss --all
                              Close every card
@@ -181,10 +183,11 @@ and toasts from r2-d2-action, k2so, and den-den-mushi, still show.
 history. `--watch` prints the current state, then another line whenever
 it changes, and exits on SIGINT or a closed pipe.
 
-These commands call com.skyguy.DenDenMushi on the session bus
-(Dismiss, Invoke, History, ClearHistory, TogglePanel, Settings,
-SetSettings, SetDoNotDisturb, and the DoNotDisturb property).
-The panel is a client of that same object."
+These commands call com.skyguy.DenDenMushi, the daemon's own bus name,
+not org.freedesktop.Notifications (Dismiss, Invoke, History,
+ClearHistory, TogglePanel, Settings, SetSettings, SetDoNotDisturb, and
+the DoNotDisturb property). The panel is a client of that same object.
+Invoke never runs an r2-d2-exec-argv program; only a card click does."
     );
 }
 

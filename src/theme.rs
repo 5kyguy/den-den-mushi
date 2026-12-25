@@ -181,6 +181,10 @@ pub struct FileConfig {
     /// Card enter, exit, restack, and replace. `false` snaps. Default on.
     /// The panel slide follows the same switch.
     pub motion: Option<bool>,
+    /// Absolute paths of the programs a card's `r2-d2-exec-argv` hint may
+    /// run when the card is clicked. Empty, the default, turns the hint off.
+    /// Read only from this file: `SetSettings` cannot change it.
+    pub exec_allowlist: Vec<String>,
     /// Read-only defaults. The daemon does not write `config.toml`.
     /// `rules.toml` replaces this list once that file exists.
     pub rules: Vec<crate::rules::AppRule>,
@@ -501,6 +505,23 @@ mod tests {
         assert_eq!(settings.timeout_low_ms, 2_000);
         assert_eq!(settings.margin, Some(12));
         assert!(settings.history_persist);
+    }
+
+    #[test]
+    fn exec_allowlist_is_empty_unless_config_toml_names_programs() {
+        assert!(FileConfig::default().exec_allowlist.is_empty());
+        let parsed: FileConfig = toml::from_str("history_max = 4\n").unwrap();
+        assert!(parsed.exec_allowlist.is_empty());
+        let parsed: FileConfig =
+            toml::from_str("exec_allowlist = [\"/usr/bin/swappy\", \"/usr/bin/xdg-open\"]\n")
+                .unwrap();
+        assert_eq!(
+            parsed.exec_allowlist,
+            vec![
+                "/usr/bin/swappy".to_string(),
+                "/usr/bin/xdg-open".to_string()
+            ]
+        );
     }
 
     #[test]

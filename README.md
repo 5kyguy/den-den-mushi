@@ -24,7 +24,8 @@ building the shell behavior on top of it.
 GTK 4 is the same CSS world as the walker and GTK templates in r2-d2. The
 stylesheet in `contrib/r2-d2/` is filled by `r2-d2-theme-apply` with
 `{{colors.<role>.default.hex}}`, then loaded through a `CssProvider`. zbus
-owns `org.freedesktop.Notifications`. The layer namespace is
+owns `org.freedesktop.Notifications`, and the daemon's control interface
+under its own name, `com.skyguy.DenDenMushi`. The layer namespace is
 `r2-d2-notifications`, which is the namespace the Hyprland blur rule in
 r2-d2 already matches.
 
@@ -109,10 +110,12 @@ newer (`-Dvapi=false` if `vapigen` is absent) and install it somewhere
 den-den-mushi
 ```
 
-The process takes `org.freedesktop.Notifications` on the session bus. The
-r2-d2 shell's Quickshell notification server claims that same name. Run one
-of them. `den-den-mushi --replace` asks to replace the current owner, and
-the replaced daemon then exits, so an upgrade leaves no second copy behind.
+The process takes `org.freedesktop.Notifications` on the session bus, and
+`com.skyguy.DenDenMushi` for its control interface. The r2-d2 shell's
+Quickshell notification server claims that same freedesktop name. Run one
+of them. `den-den-mushi --replace` asks to replace the current owner of
+both names, and the replaced daemon then exits, so an upgrade leaves no
+second copy behind.
 
 ```bash
 notify-send -a Spotify "Now playing" "Jet Plane — local file"
@@ -165,7 +168,8 @@ den-den-mushi invoke        # default action on the newest card, then close it
 offered that action, then closes it with reason 2. A card with no default
 action is only dismissed. A left click sends the action in the same case.
 Right click on a card dismisses that card, also with reason 2. An empty
-stack is a no-op.
+stack is a no-op. `invoke` never runs an `r2-d2-exec-argv` program; only a
+left click on the card does (see [Running a program on click](#running-a-program-on-click)).
 
 ### History
 
@@ -279,9 +283,12 @@ bypass_dnd = false
 ### Control API
 
 The commands above are clients of one interface, `com.skyguy.DenDenMushi`,
-at `/com/skyguy/DenDenMushi` on the session bus. The daemon that owns
-`org.freedesktop.Notifications` serves it. A control dashboard should call
-this interface, not a second protocol.
+at `/com/skyguy/DenDenMushi`, under its own bus name
+`com.skyguy.DenDenMushi`. The daemon serves it on a second connection, so
+it is not reachable through `org.freedesktop.Notifications`, which carries
+only the freedesktop notification interface. A control dashboard should call
+this interface, not a second protocol. The interface is unauthenticated:
+nothing on it runs an `r2-d2-exec-argv` program.
 
 | Member | Role |
 | --- | --- |
@@ -303,6 +310,7 @@ this interface, not a second protocol.
 | `DoNotDisturb` | Read-only property. `PropertiesChanged` when it changes |
 | `ReloadTheme()`, `Visible()`, `GetDoNotDisturb()` | Theme reload, on-screen ids, and the same flag as the property |
 
+`Invoke` and `InvokeHistory` never run an `r2-d2-exec-argv` program.
 `InvokeHistory` emits `ActionInvoked` with key `default` only when that id
 is still on screen and the card offered a default action, then closes it
 with reason 2. If it is still on screen but has no default action, it is
@@ -312,17 +320,17 @@ nothing: the app was already told. `HistoryChanged` has no arguments; read
 `Settings` again.
 
 ```bash
-busctl --user call org.freedesktop.Notifications /com/skyguy/DenDenMushi \
+busctl --user call com.skyguy.DenDenMushi /com/skyguy/DenDenMushi \
   com.skyguy.DenDenMushi Dismiss b false
-busctl --user call org.freedesktop.Notifications /com/skyguy/DenDenMushi \
+busctl --user call com.skyguy.DenDenMushi /com/skyguy/DenDenMushi \
   com.skyguy.DenDenMushi History
-busctl --user call org.freedesktop.Notifications /com/skyguy/DenDenMushi \
+busctl --user call com.skyguy.DenDenMushi /com/skyguy/DenDenMushi \
   com.skyguy.DenDenMushi ClearHistory
-busctl --user get-property org.freedesktop.Notifications /com/skyguy/DenDenMushi \
+busctl --user get-property com.skyguy.DenDenMushi /com/skyguy/DenDenMushi \
   com.skyguy.DenDenMushi DoNotDisturb
-busctl --user call org.freedesktop.Notifications /com/skyguy/DenDenMushi \
+busctl --user call com.skyguy.DenDenMushi /com/skyguy/DenDenMushi \
   com.skyguy.DenDenMushi Settings
-busctl --user call org.freedesktop.Notifications /com/skyguy/DenDenMushi \
+busctl --user call com.skyguy.DenDenMushi /com/skyguy/DenDenMushi \
   com.skyguy.DenDenMushi SetSettings s '{"timeout_normal_ms": 9000}'
 ```
 
@@ -370,6 +378,9 @@ history_persist = true
 motion = true
 ```
 
+`exec_allowlist` is also read only from this file; see
+[Running a program on click](#running-a-program-on-click).
+
 `motion` defaults to true. A card enters from 24px to the right and fades in
 over 180ms (ease-out), and leaves the same way in reverse over 120ms
 (ease-in). Cards below a dismissed one move up on a spring. `replaces_id`,
@@ -406,6 +417,32 @@ This was checked against the Hyprland wiki's layer-rule page (the
 not applied on a running Hyprland: this environment has no Hyprland
 compositor, so `hyprctl` gaps, reserved zones, and blur were not observed
 live. Headless sway has neither Hyprland gaps nor layer rules.
+
+### Running a program on click
+
+A notification can carry an `r2-d2-exec-argv` hint: a JSON array of strings,
+program first, such as `["/usr/bin/swappy", "-f", "/tmp/shot.png"]`. Any
+program on the session bus can send that hint, so it is off by default. It
+runs only when `config.toml` lists the program by absolute path:
+
+```toml
+exec_allowlist = ["/usr/bin/swappy", "/usr/bin/xdg-open"]
+```
+
+- An empty or missing `exec_allowlist` turns the hint off. The hint is then
+  ignored: it does not run and does not make the card clickable.
+- The hint's program must be an absolute path to an existing, executable
+  regular file. Relative names (`swappy`), missing files, directories, and
+  anything not on the list are refused and logged, never run.
+- Both the list entry and the program are resolved through symlinks, and
+  the resolved paths must match. A relative list entry never matches. The
+  resolved path is what runs, with the rest of the array as arguments and no
+  shell.
+- Only a left click on the card runs it. `Invoke`, `InvokeHistory`,
+  `den-den-mushi invoke`, a click in the history panel, and action buttons
+  send `ActionInvoked` as usual but never run the program.
+- `SetSettings` cannot change the list: edit `config.toml` and restart the
+  daemon.
 
 ### Runtime settings
 
@@ -495,7 +532,9 @@ systemctl --user enable --now den-den-mushi.service
 
 `contrib/dbus/org.freedesktop.Notifications.service` is an optional session
 service file for D-Bus activation. Do not install it while another
-notification server is still starting.
+notification server is still starting. `contrib/dbus/com.skyguy.DenDenMushi.service`
+is its pair for the control name, so a CLI call can start the daemon too;
+install both or neither.
 
 ## Theme
 

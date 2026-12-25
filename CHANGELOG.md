@@ -8,6 +8,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 GitHub Releases for each version are published from the matching section below;
 see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
 
+## [Unreleased]
+
+### Security
+
+- `r2-d2-exec-argv` is off by default. It runs only a program that
+  `exec_allowlist` in `config.toml` names by absolute path, compared
+  after resolving symlinks on both sides, and only on a left click on the
+  card. `Invoke`, `InvokeHistory`, `den-den-mushi invoke`, panel clicks,
+  and action buttons never run it. `SetSettings` cannot change the list.
+
+### Changed
+
+- **Breaking for bus callers:** the control interface
+  (`com.skyguy.DenDenMushi` at `/com/skyguy/DenDenMushi`) moved off the
+  `org.freedesktop.Notifications` bus name onto its own name,
+  `com.skyguy.DenDenMushi`, held on a second connection. Callers that sent
+  to `org.freedesktop.Notifications` must use the new destination. The
+  freedesktop interface itself is unchanged.
+- `--replace` replaces the owner of both names.
+- `contrib/dbus/com.skyguy.DenDenMushi.service` pairs the optional
+  activation file with the new name.
+
 ## [0.3.0] - 2026-12-15
 
 ### Removed
