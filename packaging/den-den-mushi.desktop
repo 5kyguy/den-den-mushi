@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Den-den-mushi
+GenericName=Notifications
+Comment=Notification history and per-app rules
+Exec=den-den-mushi panel
+TryExec=den-den-mushi
+Icon=den-den-mushi
+Terminal=false
+Categories=Utility;
+Keywords=history;dnd;alerts;
+StartupNotify=false

@@ -10,14 +10,15 @@
 #   DDM_VERSION     Release tag (e.g. v0.1.0) or "latest" (default)
 #   DDM_BIN_DIR     Binary directory (default: ~/.local/bin)
 #   DDM_UNIT_DIR    systemd user unit directory (default: ~/.config/systemd/user)
-#   DDM_DESKTOP_DIR Legacy .desktop directory (default: ~/.local/share/applications)
-#   DDM_ICON_DIR    Legacy SVG icon directory (default: ~/.local/share/icons/hicolor/scalable/apps)
+#   DDM_DESKTOP_DIR .desktop menu entry directory (default: ~/.local/share/applications)
+#   DDM_ICON_DIR    hicolor icon theme directory (default: ~/.local/share/icons/hicolor)
 #
 # The script downloads the release tarball, verifies it against the release
-# SHA256SUMS, installs the binary and the user unit, and restarts the daemon
-# if it was running. It never installs the D-Bus activation service — see the
-# README. Uninstall keeps the history, rules, and config. A leftover menu
-# entry and icon from v0.2.0 are removed on install and on uninstall.
+# SHA256SUMS, installs the binary, the user unit, the menu entry, and its
+# icons, and restarts the daemon if it was running. It never installs the
+# D-Bus activation service — see the README. Uninstall keeps the history,
+# rules, and config. A leftover SVG icon from v0.2.0 is removed on install
+# and on uninstall.
 
 set -euo pipefail
 
@@ -26,9 +27,10 @@ BIN_DIR="${DDM_BIN_DIR:-${HOME}/.local/bin}"
 UNIT_DIR="${DDM_UNIT_DIR:-${HOME}/.config/systemd/user}"
 UNIT="den-den-mushi.service"
 DESKTOP_DIR="${DDM_DESKTOP_DIR:-${HOME}/.local/share/applications}"
-ICON_DIR="${DDM_ICON_DIR:-${HOME}/.local/share/icons/hicolor/scalable/apps}"
+ICON_THEME="${DDM_ICON_DIR:-${HOME}/.local/share/icons/hicolor}"
 DESKTOP="den-den-mushi.desktop"
-ICON="den-den-mushi.svg"
+ICON_NAME="den-den-mushi.png"
+LEGACY_SVG="${HOME}/.local/share/icons/hicolor/scalable/apps/den-den-mushi.svg"
 work=""
 trap 'if [ -n "$work" ]; then rm -rf "$work"; fi' EXIT
 
@@ -104,17 +106,32 @@ refresh_caches() {
       || echo "den-den-mushi install: update-desktop-database failed (ignored)" >&2
   fi
   if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-    # The cache lives per icon theme, one level above scalable/apps.
-    gtk-update-icon-cache "$(dirname "$(dirname "$ICON_DIR")")" 2>/dev/null \
+    gtk-update-icon-cache "$ICON_THEME" 2>/dev/null \
       || echo "den-den-mushi install: gtk-update-icon-cache failed (ignored)" >&2
   fi
 }
 
-# The v0.2.0 settings menu entry and icon are gone; drop leftovers so a
-# launcher does not keep a dead entry after an upgrade.
-remove_legacy_menu() {
-  rm -f "${DESKTOP_DIR}/${DESKTOP}" "${ICON_DIR}/${ICON}"
-  refresh_caches
+# v0.2.0 shipped a scalable SVG. Drop it so the PNG sizes win the lookup.
+remove_legacy_icon() {
+  rm -f "$LEGACY_SVG"
+}
+
+install_icons() {
+  local stage="$1"
+  local size src
+  for size in 16 48 128; do
+    src="${stage}/packaging/icons/den-den-mushi-${size}.png"
+    mkdir -p "${ICON_THEME}/${size}x${size}/apps"
+    install -m 644 "$src" "${ICON_THEME}/${size}x${size}/apps/${ICON_NAME}"
+  done
+}
+
+remove_icons() {
+  local size
+  for size in 16 48 128; do
+    rm -f "${ICON_THEME}/${size}x${size}/apps/${ICON_NAME}"
+  done
+  remove_legacy_icon
 }
 
 uninstall() {
@@ -125,10 +142,11 @@ uninstall() {
   if systemctl --user is-enabled --quiet "$UNIT" 2>/dev/null; then
     unit_ctl disable "$UNIT"
   fi
-  rm -f "${BIN_DIR}/den-den-mushi" "${UNIT_DIR}/${UNIT}"
-  remove_legacy_menu
+  rm -f "${BIN_DIR}/den-den-mushi" "${UNIT_DIR}/${UNIT}" "${DESKTOP_DIR}/${DESKTOP}"
+  remove_icons
+  refresh_caches
   unit_ctl daemon-reload
-  echo "Removed ${BIN_DIR}/den-den-mushi, ${UNIT_DIR}/${UNIT}, and any leftover menu entry."
+  echo "Removed ${BIN_DIR}/den-den-mushi, ${UNIT_DIR}/${UNIT}, the menu entry, and the icons."
   echo "Kept config, rules, history, and do-not-disturb state:"
   echo "  ${XDG_CONFIG_HOME:-${HOME}/.config}/den-den-mushi/"
   echo "  ${XDG_STATE_HOME:-${HOME}/.local/state}/den-den-mushi/"
@@ -164,7 +182,28 @@ install_release() {
   sed "s|%h/.local/bin/den-den-mushi|${BIN_DIR}/den-den-mushi|" \
     "${work}/${tarball_dir}/contrib/systemd/${UNIT}" > "${UNIT_DIR}/${UNIT}"
 
-  remove_legacy_menu
+  # The menu entry and its icons. Tarballs before this layout do not carry
+  # them; a pinned old version installs the rest and skips the entry.
+  if [ -f "${work}/${tarball_dir}/packaging/${DESKTOP}" ] \
+    && [ -f "${work}/${tarball_dir}/packaging/icons/den-den-mushi-16.png" ] \
+    && [ -f "${work}/${tarball_dir}/packaging/icons/den-den-mushi-48.png" ] \
+    && [ -f "${work}/${tarball_dir}/packaging/icons/den-den-mushi-128.png" ]; then
+    mkdir -p "$DESKTOP_DIR"
+    # The entry's Exec and TryExec are rewritten to the absolute binary
+    # path, the same rewrite the unit gets: a launcher started at login
+    # can carry a PATH without BIN_DIR, and a PATH-relative entry then
+    # never spawns.
+    sed -e "s|^Exec=.*|Exec=${BIN_DIR}/den-den-mushi panel|" \
+        -e "s|^TryExec=.*|TryExec=${BIN_DIR}/den-den-mushi|" \
+        "${work}/${tarball_dir}/packaging/${DESKTOP}" > "${DESKTOP_DIR}/${DESKTOP}"
+    chmod 644 "${DESKTOP_DIR}/${DESKTOP}"
+    install_icons "${work}/${tarball_dir}"
+    echo "Menu entry: ${DESKTOP_DIR}/${DESKTOP}"
+  else
+    echo "den-den-mushi install: ${tag} has no menu entry; skipping it." >&2
+  fi
+  remove_legacy_icon
+  refresh_caches
   unit_ctl daemon-reload
 
   if [ "$was_active" = "1" ]; then

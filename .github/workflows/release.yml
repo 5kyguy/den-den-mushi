@@ -88,9 +88,14 @@ jobs:
           DIST=target/dist
           STAGE="$DIST/den-den-mushi-$VERSION"
           rm -rf "$STAGE"
-          mkdir -p "$STAGE/contrib"
+          mkdir -p "$STAGE/contrib" "$STAGE/packaging/icons"
           cp target/release/den-den-mushi "$STAGE/"
           cp -r contrib/. "$STAGE/contrib/"
+          cp packaging/den-den-mushi.desktop "$STAGE/packaging/"
+          cp packaging/icons/den-den-mushi-16.png \
+            packaging/icons/den-den-mushi-48.png \
+            packaging/icons/den-den-mushi-128.png \
+            "$STAGE/packaging/icons/"
           cp README.md LICENSE "$STAGE/"
           cp packaging/PKGBUILD "$DIST/PKGBUILD"
           tar -C "$DIST" -czf "$DIST/den-den-mushi-$VERSION-x86_64-linux.tar.gz" \

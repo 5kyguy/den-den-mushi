@@ -10,6 +10,17 @@ see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
 
 ## [Unreleased]
 
+### Added
+
+- A menu entry: `packaging/den-den-mushi.desktop` opens the notification
+  panel (`den-den-mushi panel`). The icon is the 16×16 pixel mark, also
+  installed at 48×48 and 128×128 under `packaging/icons/`. `install.sh`
+  installs the entry and the hicolor icons (`DDM_DESKTOP_DIR`,
+  `DDM_ICON_DIR`) and rewrites `Exec` and `TryExec` to the absolute
+  binary path. The pacman package installs them under `/usr/share`.
+  The release tarball carries both. A leftover v0.2.0 SVG icon is
+  removed on install and uninstall.
+
 ### Security
 
 - `r2-d2-exec-argv` is off by default. It runs only a program that
@@ -33,6 +44,22 @@ see the [Releases page](https://github.com/5kyguy/den-den-mushi/releases).
   (`den-den-mushi --replace`).
 - `contrib/dbus/com.skyguy.DenDenMushi.service` pairs the optional
   activation file with the new name.
+- Notification bodies keep the freedesktop markup subset. Links show as
+  underlined text and are never opened. A bare `&` or `<` stays visible.
+- `den-den-mushi --version` (and `-V`) prints the version.
+
+### Fixed
+
+- History fields are capped, the saved log is bounded, and writes happen
+  off the bus thread. Icon files are read only as bounded regular files
+  and decoded before the card sees them. `image-data` is size-checked and
+  downscaled. History text strips terminal escapes and bidi controls.
+- Cards size to their body, including `<br>`, and stop reserving empty
+  lines. Cards and history rows expose accessible names. Keyboard focus
+  can dismiss a card and act on a history row.
+- Exec children are reaped. Do-not-disturb writes share one atomic path.
+  State files are skipped when neither `HOME` nor the XDG dir is an
+  absolute path. `dnd` fails when the daemon is up but unreadable.
 
 ## [0.3.0] - 2026-12-15
 

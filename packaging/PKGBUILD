@@ -26,6 +26,10 @@ build() {
 package() {
   install -Dm755 "$srcdir/target/release/den-den-mushi" -t "$pkgdir/usr/bin/"
   install -Dm644 "$srcdir/$pkgname/packaging/den-den-mushi.service" -t "$pkgdir/usr/lib/systemd/user/"
+  install -Dm644 "$srcdir/$pkgname/packaging/den-den-mushi.desktop" -t "$pkgdir/usr/share/applications/"
+  install -Dm644 "$srcdir/$pkgname/packaging/icons/den-den-mushi-16.png" "$pkgdir/usr/share/icons/hicolor/16x16/apps/den-den-mushi.png"
+  install -Dm644 "$srcdir/$pkgname/packaging/icons/den-den-mushi-48.png" "$pkgdir/usr/share/icons/hicolor/48x48/apps/den-den-mushi.png"
+  install -Dm644 "$srcdir/$pkgname/packaging/icons/den-den-mushi-128.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/den-den-mushi.png"
   install -Dm644 "$srcdir/$pkgname/LICENSE" -t "$pkgdir/usr/share/licenses/$pkgname/"
   install -Dm644 "$srcdir/$pkgname/README.md" -t "$pkgdir/usr/share/doc/$pkgname/"
 }

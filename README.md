@@ -38,9 +38,11 @@ curl -fsSL https://raw.githubusercontent.com/5kyguy/den-den-mushi/main/scripts/i
 ```
 
 The script downloads the release tarball, verifies it against the release
-`SHA256SUMS`, installs the binary to `~/.local/bin` and the user unit to
-`~/.config/systemd/user/`, and restarts the daemon if it was running.
-Neither the script nor the package below installs
+`SHA256SUMS`, installs the binary to `~/.local/bin`, the user unit to
+`~/.config/systemd/user/`, the menu entry to `~/.local/share/applications/`,
+and the icons under `~/.local/share/icons/hicolor/`, and restarts the daemon
+if it was running. The menu entry runs `den-den-mushi panel`. Neither the
+script nor the package below installs
 `contrib/dbus/org.freedesktop.Notifications.service` — D-Bus activation
 would fight any other notification server claiming the name.
 
@@ -53,13 +55,13 @@ curl -fsSL https://raw.githubusercontent.com/5kyguy/den-den-mushi/main/scripts/i
 ```
 
 Updating re-runs the installer; uninstalling keeps the history, rules, and
-config. `DDM_BIN_DIR` and `DDM_UNIT_DIR` install elsewhere.
-`DDM_DESKTOP_DIR` and `DDM_ICON_DIR` still name the paths where a leftover
-v0.2.0 menu entry and icon are removed on install and uninstall.
+config. `DDM_BIN_DIR`, `DDM_UNIT_DIR`, `DDM_DESKTOP_DIR`, and `DDM_ICON_DIR`
+install elsewhere. `DDM_ICON_DIR` is the hicolor theme directory. A leftover
+v0.2.0 SVG icon is removed on install and uninstall.
 
 On Arch, `packaging/` builds a pacman package instead — binary in
 `/usr/bin/`, the packaged unit in `/usr/lib/systemd/user/` (not enabled by
-default), license, and README:
+default), the menu entry, the hicolor icons, license, and README:
 
 ```bash
 git clone https://github.com/5kyguy/den-den-mushi
@@ -71,7 +73,8 @@ registration reopens; until then the PKGBUILD ships in the repo and as a
 release asset.
 
 Releases are tagged `vX.Y.Z`, the version from `Cargo.toml`, and carry a
-prebuilt binary tarball, the `PKGBUILD`, and `SHA256SUMS` on GitHub. Cutting
+prebuilt binary tarball (the binary, `contrib/`, the menu entry, the icons,
+README, and LICENSE), the `PKGBUILD`, and `SHA256SUMS` on GitHub. Cutting
 one: bump the version in `Cargo.toml`, add the matching `CHANGELOG.md`
 section, then tag and push — CI (`.github/workflows/release.yml`) builds and
 publishes the release from the changelog:
@@ -551,8 +554,8 @@ and any dashboard read:
 `den-den-mushi settings` prints the report (effective value and source per
 field). `settings set FIELD VALUE` and `settings reset FIELD` write through
 `SetSettings`; `--json` prints the report verbatim. On r2-d2 the GUI for
-these fields is the quickshell notifications panel (the snail bar widget),
-which talks to the same control API through `r2-d2-notification-settings`.
+these fields is the quickshell notifications panel (the den-den-mushi bar
+widget), which talks to the same control API through `r2-d2-notification-settings`.
 A dashboard, the CLI, or a hand edit to `settings.json` all move the
 running settings the moment the daemon applies the change. The per-app
 rules stay in the notification history panel.
@@ -623,7 +626,6 @@ with every `DDM_*` directory under a scratch path and no session bus
 reachable, so the live desktop was never touched: download,
 `SHA256SUMS` verification, binary and unit install, warn-only
 `systemctl` steps, and a full uninstall that removed everything it had
-written. Later installs also drop any leftover v0.2.0 menu entry and
-icon. A release cut — the CI build, the release assets, the tag push,
-and the AUR publish — happens after this repo is pushed; nothing was
-released from here.
+written. Later installs also drop any leftover v0.2.0 SVG icon. A release
+cut — the CI build, the release assets, the tag push, and the AUR publish
+— happens after this repo is pushed; nothing was released from here.

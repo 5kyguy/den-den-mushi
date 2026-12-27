@@ -50,6 +50,7 @@ pub fn run(
     if let Some(gtk_settings) = gtk::Settings::default() {
         gtk_settings.set_gtk_application_prefer_dark_theme(true);
     }
+    gtk::Window::set_default_icon_name("den-den-mushi");
 
     let application = gtk::Application::new(
         Some("com.skyguy.den-den-mushi"),
