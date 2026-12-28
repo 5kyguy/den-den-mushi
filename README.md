@@ -34,10 +34,10 @@ r2-d2 already matches.
 Install the latest release (Linux, x86_64):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/5kyguy/den-den-mushi/main/scripts/install.sh | bash
+curl -fsSL https://skyguy.dev/den-den-mushi/install | bash
 ```
 
-The script downloads the release tarball, verifies it against the release
+The [installer](scripts/install.sh) downloads the release tarball, verifies it against the release
 `SHA256SUMS`, installs the binary to `~/.local/bin`, the user unit to
 `~/.config/systemd/user/`, the menu entry to `~/.local/share/applications/`,
 and the icons under `~/.local/share/icons/hicolor/`, and restarts the daemon
@@ -50,8 +50,8 @@ would fight any other notification server claiming the name.
 # start it (first install)
 systemctl --user enable --now den-den-mushi.service
 # update / uninstall
-curl -fsSL https://raw.githubusercontent.com/5kyguy/den-den-mushi/main/scripts/install.sh | bash
-curl -fsSL https://raw.githubusercontent.com/5kyguy/den-den-mushi/main/scripts/install.sh | bash -s -- --uninstall
+curl -fsSL https://skyguy.dev/den-den-mushi/install | bash
+curl -fsSL https://skyguy.dev/den-den-mushi/install | bash -s -- --uninstall
 ```
 
 Updating re-runs the installer; uninstalling keeps the history, rules, and

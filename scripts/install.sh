@@ -2,7 +2,7 @@
 # Install den-den-mushi from GitHub Releases (Linux, x86_64).
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/5kyguy/den-den-mushi/main/scripts/install.sh | bash
+#   curl -fsSL https://skyguy.dev/den-den-mushi/install | bash
 #   DDM_VERSION=v0.1.0 bash scripts/install.sh
 #   curl -fsSL ... | bash -s -- --uninstall
 #
@@ -223,7 +223,7 @@ install_release() {
     echo "Start with: systemctl --user enable --now ${UNIT}"
   fi
   echo "D-Bus activation is not installed; the README explains when to add it."
-  echo "Uninstall with: curl -fsSL https://raw.githubusercontent.com/${REPO}/main/scripts/install.sh | bash -s -- --uninstall"
+  echo "Uninstall with: curl -fsSL https://skyguy.dev/den-den-mushi/install | bash -s -- --uninstall"
 }
 
 main() {
